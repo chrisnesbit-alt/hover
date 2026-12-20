@@ -87,6 +87,24 @@ Verify local macOS code-signing upgrade/rollback checks (requires an initialized
 python3 scripts/test-macos-signing.py
 ```
 
+## 4b. Windows desktop fixture
+
+This opt-in check exercises the Windows driver and input monitor. It briefly moves the pointer, changes focus between two disposable forms, and sends two synthetic Escape taps. Use an idle, unlocked Windows desktop with Windows PowerShell 5.1 and WinForms. Close other foreground tests first. No model, API key, installer, admin access or client configuration is required.
+
+```powershell
+cargo run --locked --manifest-path src-rust/Cargo.toml --no-default-features --example windows_check -- --run
+```
+
+Find **Hover sample** in the taskbar if Windows opens it behind another application. Click **Start check** once within 75 seconds. Keep hands off the mouse and keyboard until both forms close. The initial click arms the fixture. Only Hover should click **Refresh sample**.
+
+A pass requires all three observations.
+
+- A UI Automation button changes to **Refresh verified** on the original window, with one counted refresh.
+- A second form at the same coordinates takes focus. The old target must be rejected while the interlock is still live.
+- The first external Escape pauses input, and the second invalidates the ticket. A click on the current target must then be rejected. The second form must register zero clicks.
+
+The example accepts no arbitrary target. It binds the child process, a random title and each window handle. A missing window, unexpected target, paused interlock or ambiguous control fails the check. Close the sample to abort. This exercises the native driver on a fixture. Physical keyboard timing, unattended launch, model quality and the approval UI need separate checks. The check saves no screenshots and does not modify Hover settings.
+
 ## 5. Opt-in Live Provider Checks
 
 The Cargo examples in `src-rust/examples/` (`audio_check`, `discovery`, `shop_check`, `workflow`) call live configured providers using keys from `~/.env` and can incur API charges. Run them explicitly only when testing live integrations.
