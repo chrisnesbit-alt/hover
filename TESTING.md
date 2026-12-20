@@ -89,7 +89,7 @@ python3 scripts/test-macos-signing.py
 
 ## 4b. Windows desktop fixture
 
-This opt-in check exercises the Windows driver and input monitor. It briefly moves the pointer, changes focus between two disposable forms, and sends two synthetic Escape taps. Use an idle, unlocked Windows desktop with Windows PowerShell 5.1 and WinForms. Close other foreground tests first. No model, API key, installer, admin access or client configuration is required.
+This opt-in check exercises the Windows driver and input monitor. It briefly moves the pointer, changes focus between two disposable forms, and sends two synthetic Escape taps. Use an isolated, unlocked Windows test desktop with Windows PowerShell 5.1 and WinForms. Run as a regular user. Close other apps first because synthetic input goes to the active desktop and the driver may inspect pixels in memory for OCR. No model, API key, installer, admin access or client configuration is required.
 
 ```powershell
 cargo run --locked --manifest-path src-rust/Cargo.toml --no-default-features --example windows_check -- --run

@@ -46,13 +46,17 @@ Dates are 19 December 2026 unless stated. "Held-out" means the cases were writte
 | V19 | U, N | Incognito shield (`guard.rs` unit tests) and first-run single-credential `doctor` matrix across 7 isolated profiles | Incognito/Private titles and browser chrome badges blocked by default; normal "private equity" page not falsely flagged; password managers stay blocked even with Incognito shield off; all 7 single-credential isolated profiles (`google`, `openai`, `anthropic`, `openrouter`, `claude`, `fish`, `none`) select the expected provider or voice |
 | V20 | H | Signed-in Antigravity CLI 1.6.1 on macOS, with a temporary MCP registration pointing through a tracing wrapper to `reflexdesk mcp` and an isolated `guard_check --no-desktop` bridge | One `status` call returned `state: idle`, `desktop: false` and `research: false`. The temporary registration was removed and the original server list verified. [Try the status prompt](../INTEGRATIONS.md#connect-the-antigravity-cli) |
 
+## Contributor report
+
+On 20 December 2026, [MatthewSnow2 reported](https://github.com/promptadvisers/hover/pull/7) a manual run of the [Windows fixture](../TESTING.md#4b-windows-desktop-fixture) on a physical x64 PC. The original form registered one refresh, the second form received zero clicks and two synthetic Escape taps stopped input. The maintainer has not independently reproduced the interactive run. CI compiles the example without driving the desktop.
+
 ## Not verified
 
-These are the honest gaps. Each is a place where a real person at a real machine has not yet confirmed the behavior.
+These areas still need independent hands-on testing.
 
 | Area | Status |
 | --- | --- |
-| Windows desktop control (reading windows, clicking, typing, capture, takeover pause, double Escape) on a real Windows desktop | **X.** The code compiles, its tests pass and the app launches in CI. Nobody has driven a Windows desktop with it |
+| Windows desktop control (reading windows, clicking, typing, capture, takeover pause, double Escape) on a real Windows desktop | **X** for general use. The contributor report covers two disposable forms and synthetic key events only |
 | Windows first-run experience: transparent bar, global shortcut, microphone prompt, credential storage | **X** beyond the launch check |
 | Linux on a real desktop session (X11 or Wayland), voice on WebKitGTK | **X** |
 | Voice with a real microphone and speakers: meters moving with your voice, barge-in, echo on speakers | **L, not run.** The meter fix is verified at harness level only |

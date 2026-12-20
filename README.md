@@ -238,8 +238,8 @@ Hover was built and filmed on a Mac. The [verification log](docs/VERIFICATION.md
 | Builds, tests pass | Yes `V1` `V3` | Yes in CI `V4` | Yes `V6` |
 | App starts, interface ready | Yes `V7` | Yes in CI `V5` | Yes under a virtual display `V6` |
 | Chat, memory, research, Studio, MCP bridge | Yes | Expected, not exercised by a person | Expected, not exercised by a person |
-| Read windows, click, type | Yes `V8` `V18` | Code complete, **never run on a real desktop** | Not available |
-| Pause when you move the mouse, stop on double Escape | Yes | Code complete, not verified | Not available |
+| Read windows, click, type | Yes `V8` `V18` | [Contributor-reported fixture click](https://github.com/promptadvisers/hover/pull/7). Typing unverified | Not available |
+| Pause when you move the mouse, stop on double Escape | Yes | Synthetic Escape reported in the fixture. Physical takeover unverified | Not available |
 | Tab batches, displays, window and system commands | Yes | Not available yet | Not available |
 | Voice | Works on the author's Mac. Not re-verified at a microphone for this release | Not verified | Not verified |
 | Saved keys | Keychain | Credential Manager | Environment or `~/.env` only |
@@ -250,7 +250,7 @@ If you are on Windows, expect rough edges and please [report what you find](http
 
 If you came from Mark Kashef's video, start with [START-HERE.md](START-HERE.md), read [Mark's Reverse-Engineering Guide](docs/REVERSE-ENGINEERING-GUIDE.md) for the full 6-step rebuild workflow and copy-ready prompts, and see [the Autonomous Voice Testing Playbook](docs/VOICE-TESTING-PLAYBOOK.md) for the speaker-to-mic testing loop. Here is what to expect when you try the filmed demos:
 
-- **Windows and Linux were not tested on real machines.** See [platform status](#status-at-a-glance).
+- **The filmed demos ran on macOS.** Windows remains experimental and Linux is a preview. See [platform status](#status-at-a-glance).
 - **The opening demos used a Mac, Chrome, Fish Audio, Firecrawl and a Google key**, all set up beforehand. Each of those is optional here, and each demo needs the service it used.
 - **The research and infographic demos had help.** The filming build carried a short note about the product being discussed, because speech recognition and web search both confuse its name with the sport. That note is not in this repo. Ask the same question here and you get what a general search returns.
 - **The live voice segment used a Fish agent tuned in the author's account** for faster interruption. A new account starts with Fish's defaults.

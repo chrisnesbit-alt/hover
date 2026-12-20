@@ -22,7 +22,7 @@ Hover runs on your computer, floats above your apps, lets you bring your own AI 
 ## Platform and cost honesty
 
 - **macOS 14 or later** is the primary tested platform for desktop control, clicking, typing, and voice.
-- **Windows 10 and 11** builds in CI and is **experimental** (desktop clicking has not been verified on a real Windows machine).
+- **Windows 10 and 11** remain **experimental**. CI checks builds and launch. A [contributor reported](https://github.com/promptadvisers/hover/pull/7) a successful click in a dedicated test window.
 - **Linux** is **preview only** for chat, tools, and MCP bridge (no desktop control adapter yet). See [docs/LINUX.md](docs/LINUX.md).
 - **Hover itself is 100% free and MIT licensed.** Third-party APIs and voice services (Google AI Studio, Fish Audio, Firecrawl, OpenAI, Anthropic) have their own pricing and terms. You can run Hover offline for text tasks using **Local (Ollama or LM Studio)** with **Device only** enabled.
 
