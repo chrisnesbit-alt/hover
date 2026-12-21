@@ -2101,28 +2101,112 @@ int rd_permissions(void) {
                     : 0);
     }
 }
-void rd_request(int kind) {
+// Returns 0=not_determined, 1=restricted, 2=denied, 3=authorized.
+int rd_media_auth_status(int kind) {
     @autoreleasepool {
-        dispatch_async(dispatch_get_main_queue(), ^{
-          if (kind == 1) {
-              CGRequestScreenCaptureAccess();
-          } else if (kind == 2) {
-              AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)
-                                                @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES});
-          } else if (kind == 3) {
-              CGRequestListenEventAccess();
-          } else if (kind == 4) {
-              [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
-                                       completionHandler:^(BOOL ok) {
-                                         (void)ok;
-                                       }];
-          } else if (kind == 5) {
-              [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
-                                       completionHandler:^(BOOL ok) {
-                                         (void)ok;
-                                       }];
-          }
+        AVMediaType mediaType = nil;
+        if (kind == 4) {
+            mediaType = AVMediaTypeAudio;
+        } else if (kind == 5) {
+            mediaType = AVMediaTypeVideo;
+        } else {
+            return 0;
+        }
+        switch ([AVCaptureDevice authorizationStatusForMediaType:mediaType]) {
+            case AVAuthorizationStatusNotDetermined: return 0;
+            case AVAuthorizationStatusRestricted: return 1;
+            case AVAuthorizationStatusDenied: return 2;
+            case AVAuthorizationStatusAuthorized: return 3;
+        }
+        return 0;
+    }
+}
+// Triggers the native macOS permission request for the given kind.
+// Returns true ONLY when an in-app macOS prompt was shown (Microphone/Camera in
+// AVAuthorizationStatusNotDetermined) so the caller does not steal focus by
+// opening System Settings on top of the dialog. Returns false when the caller
+// should open the corresponding System Settings Privacy pane directly.
+bool rd_request(int kind) {
+    @autoreleasepool {
+        if (kind == 1) {
+            if (!CGPreflightScreenCaptureAccess()) {
+                onMain(^{
+                    CGRequestScreenCaptureAccess();
+                });
+            }
+            return false;
+        }
+        if (kind == 2) {
+            if (!AXIsProcessTrusted()) {
+                onMain(^{
+                    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)
+                                                      @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES});
+                });
+            }
+            return false;
+        }
+        if (kind == 3) {
+            if (!CGPreflightListenEventAccess()) {
+                onMain(^{
+                    CGRequestListenEventAccess();
+                });
+            }
+            return false;
+        }
+        if (kind == 4 || kind == 5) {
+            AVMediaType mediaType = (kind == 4) ? AVMediaTypeAudio : AVMediaTypeVideo;
+            AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:mediaType];
+            if (status == AVAuthorizationStatusNotDetermined) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [NSRunningApplication.currentApplication activateWithOptions:0];
+                    [AVCaptureDevice requestAccessForMediaType:mediaType
+                                             completionHandler:^(BOOL ok) {
+                                               (void)ok;
+                                             }];
+                });
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+}
+bool rd_open_permissions_pane(const char *section) {
+    @autoreleasepool {
+        if (!section || !section[0]) return false;
+        NSString *anchor = [NSString stringWithUTF8String:section];
+        if (!anchor.length) return false;
+        NSString *urlStr = [NSString
+            stringWithFormat:@"x-apple.systempreferences:com.apple.preference.security?Privacy_%@", anchor];
+        NSURL *target = [NSURL URLWithString:urlStr];
+        if (!target) return false;
+        __block BOOL opened = NO;
+        onMain(^{
+            opened = [NSWorkspace.sharedWorkspace openURL:target];
+            if (opened) {
+                for (NSRunningApplication *app in [NSRunningApplication
+                         runningApplicationsWithBundleIdentifier:@"com.apple.systempreferences"]) {
+                    [app unhide];
+                    [app activateWithOptions:0];
+                    break;
+                }
+            }
         });
+        return opened;
+    }
+}
+bool rd_reveal_path(const char *path) {
+    @autoreleasepool {
+        if (!path || !path[0]) return false;
+        NSString *filePath = [NSString stringWithUTF8String:path];
+        if (!filePath.length || ![NSFileManager.defaultManager fileExistsAtPath:filePath])
+            return false;
+        NSURL *url = [NSURL fileURLWithPath:filePath];
+        if (!url) return false;
+        onMain(^{
+            [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ url ]];
+        });
+        return true;
     }
 }
 bool rd_focus(int pid, unsigned int wid) {

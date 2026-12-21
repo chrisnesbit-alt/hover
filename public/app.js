@@ -1,4 +1,5 @@
-import { desktopAccess, accessPrompt } from './access.js'
+import { desktopAccess, accessPrompt, firstMissingPermission } from './access.js'
+import { createPermissionsWizard, permissionSummary } from './permissions-wizard.js'
 import { widgetGesture } from './widget.js'
 import { fishService, voiceControls } from './voice-controls.js'
 import { invoke } from '@tauri-apps/api/core'
@@ -55,6 +56,7 @@ const send = (op, data = {}) => invoke('control', { op, data })
 if (!main && !floating) send('appearance').then(applyTheme, () => {})
 let noticeTimer,
   ui,
+  permissionsWizard,
   state,
   waylandSelects,
   voice,
@@ -863,6 +865,12 @@ function renderAccess(errorText = '') {
   if (main) {
     const access = desktopAccess(state.permissions)
     const prompt = accessPrompt({ ...state, prefs: { screen: true } }, '', true)
+    const summary = permissionSummary(state.permissions)
+    const countEl = $('#setup-perm-count')
+    if (countEl) {
+      countEl.textContent = summary.allReady ? 'All 5 ready' : `${summary.readyCount}/${summary.totalCount}`
+      countEl.dataset.complete = String(summary.allReady)
+    }
     $('#access-hint').textContent = prompt.hint
     $('#access-steps').innerHTML = access.ready
       ? `<span class="access-ready">${icon('check-circle')} Ready</span>`
@@ -884,9 +892,11 @@ function renderAccess(errorText = '') {
   banner.hidden = !setup && (!prompt.label || widgetView !== 'expanded')
   if (banner.hidden) return
   const hint = prompt.hint
+  const missingStep = firstMissingPermission(state, permissionIssue)
+  const guidedBtn = `<button type="button" class="soft" data-action="open-permissions-wizard" data-step="${safe(missingStep)}">Guided setup</button>`
   const buttons = prompt.enable
-    ? '<button type="button" class="primary" data-action="enable-screen">Enable desktop</button>'
-    : permissionButtons(prompt.steps) + (prompt.reveal ? revealButton : '')
+    ? '<button type="button" class="primary" data-action="enable-screen">Enable desktop</button>' + guidedBtn
+    : permissionButtons(prompt.steps) + (prompt.reveal ? revealButton : '') + guidedBtn
   banner.innerHTML = `<span>${safe(hint)}</span><div class="banner-actions">${buttons}${setup ? '<button type="button" class="soft" data-action="compose">Done</button>' : ''}</div>`
 }
 async function chooseMode(mode, setup = false) {
@@ -1222,6 +1232,7 @@ function renderSettings(data) {
   }
   renderAccess()
   renderStatus()
+  if (main) permissionsWizard?.sync(state)
   if (waitingForGrant && state.prefs.screen && desktopReady()) compose()
   if (floating && widgetView === 'welcome' && p.onboarded) compose()
 }
@@ -1234,8 +1245,15 @@ async function save(patch, expected = state.settings_id) {
   await send('prefs', { expected, draft: { ...state.prefs, ...patch } })
   await refresh()
 }
-function showConsole(tab, panel) {
-  return send('show', { surface: 'console', tab, panel })
+function showConsole(tab, panel, step) {
+  return send('show', { surface: 'console', tab, panel, ...(step ? { step } : {}) })
+}
+async function openWidgetPermissionsWizard(step = '') {
+  try {
+    await send('open_permissions_wizard', step ? { step } : {})
+  } catch {
+    await showConsole('connections', 'permissions_wizard', step)
+  }
 }
 let restartingFishVoice = false
 async function restartFishVoice(id, next) {
@@ -1741,6 +1759,11 @@ function event(kind, payload) {
       if (main) ui?.tab('session')
       break
     case 'navigate':
+      if (main && payload.panel === 'permissions_wizard') {
+        ui?.tab('connections', '', 'permissions')
+        permissionsWizard?.open({ step: payload.step || '' })
+        break
+      }
       ui?.tab(payload.tab, payload.goal, payload.panel, payload.proposal)
       if (main && payload.tab === 'session' && payload.panel === 'choose-voice') protect(null, voiceUI.choose)
       break
@@ -1922,7 +1945,36 @@ function event(kind, payload) {
   }
 }
 async function init() {
-  if (main) ui = consoleUI({ send, notify, protect, ask, refresh, save, current: () => state })
+  if (main) {
+    permissionsWizard = createPermissionsWizard({
+      send,
+      save,
+      refresh,
+      current: () => state,
+      notify,
+      protect,
+      onPermissions: (perms, raw) => {
+        if (!state) return
+        state = {
+          ...state,
+          permissions: { ...state.permissions, ...perms },
+          ...(typeof raw?.can_reveal === 'boolean' ? { can_reveal: raw.can_reveal } : {}),
+        }
+        ui?.config.render(state)
+        renderAccess()
+      },
+    })
+    ui = consoleUI({
+      send,
+      notify,
+      protect,
+      ask,
+      refresh,
+      save,
+      current: () => state,
+      openPermissionsWizard: (step = '') => permissionsWizard?.open({ step }),
+    })
+  }
   if (floating)
     voice = new Conversation(send, (msg, t) => {
       if (t) {
@@ -2028,6 +2080,7 @@ async function init() {
         : showConsole(panel === 'choose-voice' ? 'session' : 'connections', panel),
   })
   await refresh()
+  if (main) permissionsWizard?.maybeAutoOpen(state)
   void protect(null, refreshChats)
   $('#chat-picker').onchange = (e) => protect(null, async () => {
     try {
@@ -2071,7 +2124,7 @@ async function init() {
       return
     }
     const b = e.target.closest('button')
-    if (!b || b.closest('#dialog,#connections,#studio')) return
+    if (!b || b.closest('#dialog,#connections,#studio,#permissions-wizard')) return
     const { action, mode, perm, openTab } = b.dataset
     if (action === 'edit-request') {
       if (!lastRequest || b.dataset.request !== lastRequest.id) return
@@ -2138,8 +2191,14 @@ async function init() {
     }
     if (action === 'pick-model') return showModelPicker()
     if (action === 'history') return widgetView === 'expanded' ? compose() : setWidgetView('expanded')
+    if (action === 'open-permissions-wizard') {
+      const step = b.dataset.step || ''
+      if (main) permissionsWizard?.open({ step })
+      else protect(b, () => openWidgetPermissionsWizard(step))
+      return
+    }
     if (action === 'desktop-access') {
-      setWidgetView(widgetView === 'setup' ? 'compose' : 'setup')
+      protect(b, () => openWidgetPermissionsWizard(firstMissingPermission(state, permissionIssue)))
       return
     }
     if (action === 'start-yolo' && e.isTrusted) {

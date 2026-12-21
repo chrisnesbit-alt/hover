@@ -2,6 +2,7 @@ import { geminiSettings, catalogDialog, catalog } from './voice-catalog.js'
 import { bridgeForm, bridgePanel } from './bridge.js'
 import { providerForm, providerPanel, pendingLogin } from './providers.js'
 import { $, all, icon, safe, option, select, sw, header, voices, googleVoice, fireIcon } from './layout.js'
+import { permissionSummary, stepStatus, stepActionMeta, WIZARD_STEPS } from './permissions-wizard.js'
 
 const services = {
   google: 'Google AI',
@@ -36,11 +37,22 @@ ${sw('pixels', 'Include window images', 'Share a screenshot when possible. Hide 
 ${sw('thumbnails', 'Save local previews', 'Keep small screenshots in your activity log. Exports include these images.')}
 </div>
 <div class="group"><h2>System permissions</h2><p class="hint">Desktop control uses Accessibility and Input Monitoring. Access updates automatically. Images, camera and voice are optional.</p>
+<div class="perm-guided-card">
+  <div class="perm-guided-icon">${icon('shield-check')}</div>
+  <div class="perm-guided-copy">
+    <div class="perm-guided-title-row">
+      <strong>Guided permissions walkthrough</strong>
+      <span class="perm-summary-pill" id="perm-summary-pill">Checking…</span>
+    </div>
+    <small>Step-by-step macOS setup with live detection, stale-entry repair, and in-app screen controls.</small>
+  </div>
+  <button type="button" class="primary perm-guided-btn" data-action="open-permissions-wizard">${icon('sparkle')}<span>Walk through permissions</span></button>
+</div>
 <div class="provider-line" id="repair-access" hidden><span><strong>Already enabled?</strong><small>Remove the old Hover entry, then add this copy.</small></span><button type="button" class="soft" data-action="reveal-app">Show Hover in Finder</button></div>
 ${Object.entries(permissionNames)
   .map(
     ([kind, title]) =>
-      `<div class="provider-line"><span><strong>${title}</strong><small id="permission-${kind}">Checking</small></span><button class="soft" data-permission="${kind}" type="button">Open settings ${icon('arrow-square-out')}</button></div>`,
+      `<div class="provider-line perm-row" data-perm-row="${kind}"><span><strong>${title}</strong><small id="permission-${kind}" class="perm-row-status">Checking</small></span><button class="soft" data-permission="${kind}" type="button"><span class="perm-btn-label">Open settings</span> ${icon('arrow-square-out')}</button></div>`,
   )
   .join('')}
 </div>`
@@ -103,7 +115,7 @@ function form() {
     </div><footer class="save-bar"><span class="hint" id="save-hint">Changes apply when you save.</span><div class="button-row"><button type="button" class="quiet" id="discard-settings" data-action="discard" hidden>Discard</button><button class="primary">Save settings ${icon('check')}</button></div></footer>
     </form>`
 }
-export function connections({ send, save, refresh, current, notify, protect }) {
+export function connections({ send, save, refresh, current, notify, protect, openPermissionsWizard }) {
   const root = $('#connections')
   root.innerHTML = form() + catalogDialog()
   const library = catalog({ current, changed, send })
@@ -232,12 +244,30 @@ export function connections({ send, save, refresh, current, notify, protect }) {
       $('#key-local').textContent = s.local_key_tested
         ? 'Tested this session for ' + s.prefs.local_url
         : (source[s.sources?.local] || 'Key available') + ' · Test it before use'
-    for (const name in permissionNames)
-      $('#permission-' + name).textContent = s.permissions[name]
-        ? 'Available'
-        : name === 'monitor' && s.permissions.monitor_allowed
-          ? 'Reconnecting'
-          : 'Off'
+    const permSummary = permissionSummary(s.permissions)
+    const permPill = $('#perm-summary-pill')
+    if (permPill) {
+      permPill.textContent = permSummary.allReady
+        ? `All ${permSummary.totalCount} ready`
+        : `${permSummary.readyCount} of ${permSummary.totalCount} ready`
+      permPill.dataset.complete = String(permSummary.allReady)
+    }
+    for (const step of WIZARD_STEPS) {
+      const name = step.key
+      const status = stepStatus(step, s.permissions)
+      const statusEl = $('#permission-' + name)
+      if (statusEl) {
+        statusEl.textContent =
+          status === 'granted' ? 'Enabled' : status === 'reconnecting' ? 'Reconnecting' : 'Needs access'
+        statusEl.dataset.status = status
+      }
+      const btn = root.querySelector(`button[data-permission="${name}"]`)
+      if (btn) {
+        const meta = stepActionMeta(step, s.permissions)
+        const label = btn.querySelector('.perm-btn-label')
+        if (label) label.textContent = status === 'granted' ? 'Open settings' : meta.iconName === 'arrow-square-out' ? 'Open settings' : 'Allow'
+      }
+    }
     appearance(s)
     $('#repair-access').hidden =
       !s.can_reveal ||
@@ -432,6 +462,11 @@ export function connections({ send, save, refresh, current, notify, protect }) {
         dialog.onclose = () => dialog.replaceChildren()
         dialog.showModal()
       })
+    if (action === 'open-permissions-wizard') {
+      e.preventDefault()
+      openPermissionsWizard?.()
+      return
+    }
     if (action === 'browse-voices') return protect(el, library.show)
     if (
       login ||

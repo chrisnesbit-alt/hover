@@ -56,3 +56,15 @@ export function accessPrompt(state, issue = '', setup = false) {
     }
   return { steps, label: '', hint: 'Desktop control is ready.' }
 }
+
+export function firstMissingPermission(state, issue = '') {
+  const prompt = accessPrompt(state || { permissions: {}, prefs: { screen: true } }, issue, false)
+  if (prompt.steps?.length) return prompt.steps[0][0]
+  const p = state?.permissions || {}
+  if (!p.accessibility) return 'accessibility'
+  if (!p.monitor) return 'monitor'
+  if (!p.capture) return 'capture'
+  if (!p.microphone) return 'microphone'
+  if (!p.camera) return 'camera'
+  return ''
+}

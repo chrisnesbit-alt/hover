@@ -262,7 +262,7 @@ const header = (label, hint, extra = '') =>
   `<header class="section-head"><div><h1>${label}</h1><p>${hint}</p></div>${extra}</header>`
 
 const setup = `<section class="intro" id="setup" hidden>
-    <div class="intro-head"><h2>Quick setup</h2><button class="quiet" data-tab="connections">Choose a model ${icon('arrow-right')}</button><button data-action="skip" class="quiet">Skip for now</button></div>
+    <div class="intro-head"><h2>Quick setup</h2><button type="button" class="soft intro-wizard-btn" data-action="open-permissions-wizard">${icon('shield-check')}<span>Guided permissions</span><span class="intro-perm-count" id="setup-perm-count"></span></button><button class="quiet" data-tab="connections">Choose a model ${icon('arrow-right')}</button><button data-action="skip" class="quiet">Skip for now</button></div>
     <div class="intro-row">${icon('monitor')}<div><strong>Control this computer</strong><p id="access-hint"></p></div><div class="button-row" id="access-steps"></div></div>
     <div class="intro-row">${icon('lightning')}<div><strong>Run without asking</strong><p>Run typed and voice actions without asking, including purchases. Share active window labels with your model.</p></div><button class="primary" data-action="start-yolo">Use YOLO</button></div>
 </section>`
@@ -456,6 +456,7 @@ export function consoleView() {
   <div id="notice" role="status" hidden></div>
   <dialog id="dialog"></dialog>
   ${voiceChooser()}
+  <dialog id="permissions-wizard" class="perm-wizard" aria-labelledby="pw-title" aria-describedby="pw-subtitle"></dialog>
 </div>`
 }
 export { empty, header }

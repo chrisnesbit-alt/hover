@@ -28,7 +28,8 @@ extern "C" {
     fn rd_permissions() -> i32;
     fn rd_drive_ready() -> bool;
     fn rd_listening() -> bool;
-    fn rd_request(kind: i32);
+    fn rd_request(kind: i32) -> bool;
+    fn rd_open_permissions_pane(section: *const c_char) -> bool;
     fn rd_listen(handler: extern "C" fn(bool));
     fn rd_focus(pid: i32, wid: u32) -> bool;
     fn rd_grok_prompt(pid: i32, chars: *const u16, count: i32, insert: bool) -> i32;
@@ -70,15 +71,37 @@ fn decode<T: DeserializeOwned>(raw: *mut c_char) -> Option<T> {
 static MONITOR: OnceLock<Arc<Interlock>> = OnceLock::new();
 static LISTENER_STATE: LazyLock<(Mutex<bool>, Condvar)> =
     LazyLock::new(|| (Mutex::new(false), Condvar::new()));
-static PERMS_CACHE: Mutex<Option<(Instant, Permissions)>> = Mutex::new(None);
 static SCAN: Mutex<()> = Mutex::new(());
 static CACHED_REGION: LazyLock<String> = LazyLock::new(|| {
     let [code] = decode::<[String; 1]>(unsafe { rd_region() }).unwrap_or_default();
     code
 });
-fn invalidate_perms_cache() {
-    if let Ok(mut g) = PERMS_CACHE.lock() {
-        *g = None;
+fn permission_spec(kind: &str) -> Result<(i32, &'static str)> {
+    Ok(match kind {
+        "capture" | "screen" | "screen_recording" => (1, "ScreenCapture"),
+        "accessibility" => (2, "Accessibility"),
+        "monitor" | "input" | "input_monitoring" => (3, "ListenEvent"),
+        "microphone" => (4, "Microphone"),
+        "camera" => (5, "Camera"),
+        _ => bail!("Unknown permission"),
+    })
+}
+fn open_privacy_settings(section: &str) {
+    if let Ok(c_section) = CString::new(section) {
+        if unsafe { rd_open_permissions_pane(c_section.as_ptr()) } {
+            return;
+        }
+    }
+    let url = format!("x-apple.systempreferences:com.apple.preference.security?Privacy_{section}");
+    if let Ok(c_url) = CString::new(url.as_str()) {
+        if unsafe { rd_open_url(c_url.as_ptr(), std::ptr::null(), false) } {
+            return;
+        }
+    }
+    if let Ok(mut child) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
 }
 static PHYSICAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -406,6 +429,21 @@ fn title_change_only(before: &WindowInfo, after: &WindowInfo) -> bool {
 }
 
 #[test]
+fn permission_spec_maps_all_five_permissions_and_aliases() {
+    assert_eq!(permission_spec("capture").unwrap(), (1, "ScreenCapture"));
+    assert_eq!(permission_spec("screen").unwrap(), (1, "ScreenCapture"));
+    assert_eq!(
+        permission_spec("accessibility").unwrap(),
+        (2, "Accessibility")
+    );
+    assert_eq!(permission_spec("monitor").unwrap(), (3, "ListenEvent"));
+    assert_eq!(permission_spec("input").unwrap(), (3, "ListenEvent"));
+    assert_eq!(permission_spec("microphone").unwrap(), (4, "Microphone"));
+    assert_eq!(permission_spec("camera").unwrap(), (5, "Camera"));
+    assert!(permission_spec("unknown").is_err());
+}
+
+#[test]
 fn rescan_only_after_title_change_in_the_same_window() {
     let before = WindowInfo {
         id: 3,
@@ -498,50 +536,22 @@ impl DesktopDriver for Native {
         unsafe { rd_drive_ready() }
     }
     fn permissions(&self) -> Permissions {
-        if let Ok(cache) = PERMS_CACHE.lock() {
-            if let Some((at, perms)) = *cache {
-                if at.elapsed() < Duration::from_millis(350) {
-                    return perms;
-                }
-            }
-        }
         let p = unsafe { rd_permissions() };
-        let perms = Permissions {
+        Permissions {
             capture: p & 1 != 0,
             accessibility: p & 2 != 0,
             monitor: p & 4 != 0,
             microphone: p & 8 != 0,
             monitor_allowed: p & 16 != 0,
             camera: p & 32 != 0,
-        };
-        if let Ok(mut cache) = PERMS_CACHE.lock() {
-            *cache = Some((Instant::now(), perms));
         }
-        perms
     }
     fn permissions_page(&self, kind: &str) -> Result<()> {
-        invalidate_perms_cache();
-        let (id, section) = match kind {
-            "capture" => (1, "ScreenCapture"),
-            "accessibility" => (2, "Accessibility"),
-            "monitor" => (3, "ListenEvent"),
-            "microphone" => (4, "Microphone"),
-            "camera" => (5, "Camera"),
-            _ => bail!("Unknown permission"),
-        };
-        unsafe { rd_request(id) };
-        let url =
-            format!("x-apple.systempreferences:com.apple.preference.security?Privacy_{section}");
-        if let Ok(c_url) = CString::new(url.as_str()) {
-            if unsafe { rd_open_url(c_url.as_ptr(), std::ptr::null(), false) } {
-                return Ok(());
-            }
+        let (id, section) = permission_spec(kind)?;
+        if unsafe { rd_request(id) } {
+            return Ok(());
         }
-        if let Ok(mut child) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
-            thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
+        open_privacy_settings(section);
         Ok(())
     }
     fn monitor(&self, lock: Arc<Interlock>) -> Result<()> {
@@ -550,7 +560,6 @@ impl DesktopDriver for Native {
         if unsafe { rd_listening() } {
             return Ok(());
         }
-        invalidate_perms_cache();
         let access = self.permissions();
         ensure!(
             access.accessibility || access.monitor_allowed,
@@ -572,7 +581,6 @@ impl DesktopDriver for Native {
                 active = g;
             }
             if unsafe { rd_listening() } {
-                invalidate_perms_cache();
                 return Ok(());
             }
             if !*active {
@@ -583,7 +591,6 @@ impl DesktopDriver for Native {
                         unsafe { rd_listen(physical) };
                         let (mu, cv) = &*LISTENER_STATE;
                         *mu.lock().unwrap() = false;
-                        invalidate_perms_cache();
                         cv.notify_all();
                     });
                 if let Err(err) = spawned {
@@ -596,7 +603,6 @@ impl DesktopDriver for Native {
         let deadline = Instant::now() + Duration::from_millis(400);
         loop {
             if unsafe { rd_listening() } {
-                invalidate_perms_cache();
                 return Ok(());
             }
             let active = mu.lock().unwrap();
@@ -609,7 +615,6 @@ impl DesktopDriver for Native {
             }
             let _ = cv.wait_timeout(active, rem.min(Duration::from_millis(10)));
         }
-        invalidate_perms_cache();
         bail!("{}", self.permissions().control_issue())
     }
     fn observe(&self, pixels: bool) -> Result<Frame> {

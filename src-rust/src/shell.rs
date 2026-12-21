@@ -1033,6 +1033,61 @@ fn running_bundle() -> Option<std::path::PathBuf> {
         .then(|| bundle.to_path_buf())
 }
 
+#[cfg(target_os = "macos")]
+fn media_status_name(code: i32) -> &'static str {
+    match code {
+        1 => "restricted",
+        2 => "denied",
+        3 => "authorized",
+        _ => "not_determined",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn permission_privacy_section(kind: &str) -> Result<&'static str> {
+    Ok(match kind {
+        "capture" | "screen" | "screen_recording" => "ScreenCapture",
+        "accessibility" => "Accessibility",
+        "monitor" | "input" | "input_monitoring" => "ListenEvent",
+        "microphone" => "Microphone",
+        "camera" => "Camera",
+        _ => bail!("Unknown permission"),
+    })
+}
+
+fn permissions_payload(rt: &Runtime) -> Value {
+    let mut perms = rt.device.permissions();
+    if !perms.monitor && (perms.accessibility || perms.monitor_allowed) {
+        let _ = rt.device.monitor(rt.lock.clone());
+        perms = rt.device.permissions();
+    }
+    let mut v = json!(perms);
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn rd_media_auth_status(kind: i32) -> i32;
+        }
+        v["can_reveal"] = json!(running_bundle().is_some());
+        v["microphone_status"] = json!(media_status_name(unsafe { rd_media_auth_status(4) }));
+        v["camera_status"] = json!(media_status_name(unsafe { rd_media_auth_status(5) }));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        v["can_reveal"] = json!(false);
+        v["microphone_status"] = json!(if perms.microphone {
+            "authorized"
+        } else {
+            "not_determined"
+        });
+        v["camera_status"] = json!(if perms.camera {
+            "authorized"
+        } else {
+            "not_determined"
+        });
+    }
+    v
+}
+
 fn arg<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().context("Missing input")
 }
@@ -1239,7 +1294,8 @@ impl Desktop {
                 return Ok(json!({"acked":true}));
             }
             "snapshot" => {
-                if !rt.device.permissions().monitor {
+                let perms = rt.device.permissions();
+                if !perms.monitor && (perms.accessibility || perms.monitor_allowed) {
                     let _ = rt.device.monitor(rt.lock.clone());
                 }
                 let mut v = rt.snapshot();
@@ -1300,17 +1356,72 @@ impl Desktop {
                     resize_widget(app, view, dim("width"), height, false)?;
                 }
             }
-            "permission" => rt.device.permissions_page(arg(&data, "kind")?)?,
+            "permissions" => return Ok(permissions_payload(rt)),
+            "permission" | "request_permission" => {
+                rt.device.permissions_page(arg(&data, "kind")?)?;
+            }
+            "open_permissions" => {
+                let kind = arg(&data, "kind")?;
+                #[cfg(target_os = "macos")]
+                {
+                    let section = permission_privacy_section(kind)?;
+                    extern "C" {
+                        fn rd_open_permissions_pane(section: *const std::ffi::c_char) -> bool;
+                    }
+                    let opened = std::ffi::CString::new(section)
+                        .ok()
+                        .is_some_and(|s| unsafe { rd_open_permissions_pane(s.as_ptr()) });
+                    if !opened {
+                        let url = format!(
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_{section}"
+                        );
+                        if let Ok(mut child) =
+                            std::process::Command::new("/usr/bin/open").arg(url).spawn()
+                        {
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                            });
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    rt.device.permissions_page(kind)?;
+                }
+            }
+            "open_permissions_wizard" => {
+                show(app, "console", true);
+                let step = data["step"].as_str();
+                send(
+                    app,
+                    "console",
+                    "navigate",
+                    &json!({
+                        "tab": "connections",
+                        "panel": "permissions_wizard",
+                        "step": step,
+                    }),
+                );
+            }
             #[cfg(target_os = "macos")]
             "reveal_app" => {
                 // Never accept a filesystem path from a webview.
                 let bundle =
                     running_bundle().context("Launch the installed copy of Hover first.")?;
-                let status = std::process::Command::new("/usr/bin/open")
-                    .arg("-R")
-                    .arg(bundle)
-                    .status()?;
-                ensure!(status.success(), "Could not reveal Hover in Finder.");
+                extern "C" {
+                    fn rd_reveal_path(path: *const std::ffi::c_char) -> bool;
+                }
+                let revealed = bundle
+                    .to_str()
+                    .and_then(|p| std::ffi::CString::new(p).ok())
+                    .is_some_and(|c| unsafe { rd_reveal_path(c.as_ptr()) });
+                if !revealed {
+                    let status = std::process::Command::new("/usr/bin/open")
+                        .arg("-R")
+                        .arg(bundle)
+                        .status()?;
+                    ensure!(status.success(), "Could not reveal Hover in Finder.");
+                }
             }
             // Both the widget and the session answer can reopen an existing result.
             // Reuse the local decoder without asking an image provider for a new one.
@@ -1420,7 +1531,11 @@ impl Desktop {
                         app,
                         "console",
                         "navigate",
-                        &json!({"tab":data["tab"],"panel":data["panel"]}),
+                        &json!({
+                            "tab": data["tab"],
+                            "panel": data["panel"],
+                            "step": data["step"],
+                        }),
                     );
                 }
             }
@@ -2326,7 +2441,7 @@ fn startup(app: &AppHandle) -> Result<()> {
                     }
                 }
                 let mut next = device.permissions();
-                if !next.monitor {
+                if !next.monitor && (next.accessibility || next.monitor_allowed) {
                     let _ = device.monitor(rt.lock.clone());
                     next = device.permissions();
                 }
@@ -2646,5 +2761,41 @@ mod profile_tests {
         assert!(super::protect_window_capture("confirm", true, false));
 
         assert!(!super::protect_window_capture("confirm", false, true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn permission_helpers_cover_all_five_mac_panes_and_media_states() {
+        assert_eq!(super::media_status_name(0), "not_determined");
+        assert_eq!(super::media_status_name(1), "restricted");
+        assert_eq!(super::media_status_name(2), "denied");
+        assert_eq!(super::media_status_name(3), "authorized");
+        assert_eq!(super::media_status_name(99), "not_determined");
+
+        assert_eq!(
+            super::permission_privacy_section("accessibility").unwrap(),
+            "Accessibility"
+        );
+        assert_eq!(
+            super::permission_privacy_section("monitor").unwrap(),
+            "ListenEvent"
+        );
+        assert_eq!(
+            super::permission_privacy_section("input").unwrap(),
+            "ListenEvent"
+        );
+        assert_eq!(
+            super::permission_privacy_section("capture").unwrap(),
+            "ScreenCapture"
+        );
+        assert_eq!(
+            super::permission_privacy_section("microphone").unwrap(),
+            "Microphone"
+        );
+        assert_eq!(
+            super::permission_privacy_section("camera").unwrap(),
+            "Camera"
+        );
+        assert!(super::permission_privacy_section("bogus").is_err());
     }
 }
