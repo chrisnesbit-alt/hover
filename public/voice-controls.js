@@ -1,4 +1,4 @@
-import { $, all, icon, voices, googleVoice } from './layout.js'
+import { $, all, icon, voices, googleVoice, visionVoice } from './layout.js'
 import { soundField } from './soundfield.js'
 import { compactVoices } from './voice-catalog.js'
 
@@ -25,6 +25,8 @@ const builtInFish = [
 ]
 const fishId = (id) => /^[0-9a-f]{32}$/i.test(id || '')
 export const fishService = (service) => service === 'fish' || service === 'fish_realtime'
+export const canShowVisionControls = (service, prefs = {}) =>
+  visionVoice(service) && !prefs?.local_only
 const presetField = (service) =>
   fishService(service)
     ? 'fish_voice'
@@ -34,7 +36,7 @@ const presetField = (service) =>
         ? 'gemini_voice'
         : null
 
-export function voiceControls({ floating, send, read, readSpectra, state, save, config, notify, navigate }) {
+export function voiceControls({ floating, send, read, readSpectra, readVision, state, save, config, notify, navigate }) {
   const redraw = soundField($('.wave'), floating ? 'bars' : 'ribbon', () => {
     const status = read()
     if (status.active) {
@@ -57,11 +59,17 @@ export function voiceControls({ floating, send, read, readSpectra, state, save, 
   const menu = $('.voice-menu')
   const clock = $('.call-time')
   const mute = $('.mute')
+  const camBtn = $('.vision-cam')
+  const screenBtn = $('.vision-screen')
+  const chooserProactive = $('#chooser-proactive')
+  const chooserProactiveInput = $('#chooser_proactive_video')
   let started = 0,
     tick,
     monitor,
     lastSampleAt = 0,
     lastMuteIcon = '',
+    lastCamIcon = '',
+    lastScreenIcon = '',
     lastMeterKey = ''
   const picker = $('#output-voice-picker')
   const output = $('#output-voice')
@@ -204,6 +212,21 @@ export function voiceControls({ floating, send, read, readSpectra, state, save, 
       event.preventDefault()
       if (event.isTrusted) void applyPreset(voiceId.value, true)
     }
+    if (chooserProactiveInput) {
+      chooserProactiveInput.onchange = async () => {
+        if (!chooser.open || read().active || chooser.inert) return
+        const next = chooserProactiveInput.checked
+        chooser.inert = true
+        try {
+          await save({ proactive_video: next })
+        } catch (error) {
+          chooserProactiveInput.checked = !!state().prefs.proactive_video
+          notify(error, true)
+        } finally {
+          chooser.inert = false
+        }
+      }
+    }
     chooser.addEventListener('close', () => {
       if (chooser.open) return
       request++
@@ -272,6 +295,48 @@ export function voiceControls({ floating, send, read, readSpectra, state, save, 
     if (nextMuteIcon !== lastMuteIcon) {
       lastMuteIcon = nextMuteIcon
       mute.innerHTML = icon(nextMuteIcon)
+    }
+    const canVision = canShowVisionControls(service, state().prefs)
+    const vision = readVision ? readVision() : { camera: false, screen: false, shielded: false, reason: '' }
+    if (camBtn) {
+      camBtn.hidden = !canVision
+      camBtn.setAttribute('aria-pressed', String(!!vision.camera))
+      camBtn.title = !active
+        ? 'Start voice with camera'
+        : vision.camera
+          ? 'Turn off camera'
+          : 'Share camera'
+      camBtn.setAttribute('aria-label', camBtn.title)
+      const nextCamIcon = vision.camera ? 'video-camera' : 'video-camera-slash'
+      if (nextCamIcon !== lastCamIcon) {
+        lastCamIcon = nextCamIcon
+        camBtn.innerHTML = icon(nextCamIcon)
+      }
+    }
+    if (screenBtn) {
+      const screenShielded = !!(vision.screen && vision.shielded)
+      screenBtn.hidden = !canVision
+      screenBtn.setAttribute('aria-pressed', String(!!vision.screen))
+      screenBtn.classList.toggle('shielded', screenShielded)
+      screenBtn.title = !active
+        ? 'Start voice with live screen'
+        : vision.screen
+          ? screenShielded
+            ? 'Live screen shielded · Click to stop'
+            : 'Stop sharing live screen'
+          : 'Share live screen'
+      screenBtn.setAttribute('aria-label', screenBtn.title)
+      const nextScreenIcon = screenShielded ? 'shield-check' : 'monitor-play'
+      if (nextScreenIcon !== lastScreenIcon) {
+        lastScreenIcon = nextScreenIcon
+        screenBtn.innerHTML = icon(nextScreenIcon)
+      }
+    }
+    if (!floating && chooserProactive && chooserProactiveInput) {
+      const supportsProactive = ['gemini', 'gemini4'].includes(service) && !state().prefs.local_only
+      chooserProactive.hidden = !supportsProactive
+      chooserProactiveInput.checked = !!state().prefs.proactive_video
+      chooserProactiveInput.disabled = !!active
     }
     if (!floating) {
       menu.disabled = !!active && !fishService(service)
@@ -349,6 +414,12 @@ export function voiceControls({ floating, send, read, readSpectra, state, save, 
           : text.dataset.note
     }
     chooser.showModal()
+    if (chooserProactive && chooserProactiveInput) {
+      const svc = state().prefs.voice
+      chooserProactive.hidden = !['gemini', 'gemini4'].includes(svc) || !!state().prefs.local_only
+      chooserProactiveInput.checked = !!state().prefs.proactive_video
+      chooserProactiveInput.disabled = !!active
+    }
     void loadPresets()
     chooser.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true })
   }

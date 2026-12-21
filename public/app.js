@@ -1,4 +1,5 @@
-import { desktopAccess, accessPrompt } from './access.js'
+import { desktopAccess, accessPrompt, firstMissingPermission } from './access.js'
+import { createPermissionsWizard, permissionSummary } from './permissions-wizard.js'
 import { widgetGesture } from './widget.js'
 import { fishService, voiceControls } from './voice-controls.js'
 import { invoke } from '@tauri-apps/api/core'
@@ -13,6 +14,7 @@ import {
   consoleView,
   voices,
   googleVoice,
+  visionVoice,
   providers,
   executionChoice,
   modeName,
@@ -23,6 +25,15 @@ import {
   clockNames,
 } from './layout.js'
 import { Conversation } from './audio.js'
+import {
+  COMPACT_PILL_HEIGHT,
+  COMPACT_PIP_HEIGHT,
+  COMPACT_PIP_MIN_WIDTH,
+  MAX_PREVIEW_B64_CHARS,
+  VisionSession,
+  compactPillSize,
+  triggerVisionSource,
+} from './vision.js'
 import { voiceLine, reviseSpeech, finishSpeech } from './voice-receipts.js'
 import { consoleUI } from './console.js'
 import { renderMarkdown } from './markdown.js'
@@ -45,11 +56,18 @@ const send = (op, data = {}) => invoke('control', { op, data })
 if (!main && !floating) send('appearance').then(applyTheme, () => {})
 let noticeTimer,
   ui,
+  permissionsWizard,
   state,
   waylandSelects,
   voice,
+  vision,
   voiceUI,
   muted = false,
+  visionState = { camera: false, screen: false, shielded: false, reason: '' },
+  consoleVisionPreviewState = { jpeg: '', camera: false, screen: false, shielded: false, reason: '' },
+  overlayAnnotations = [],
+  overlayTakeoverTimer = null,
+  overlayNextId = 1,
   voiceText = '',
   connected = false,
   voiceSession = '',
@@ -70,6 +88,7 @@ let noticeTimer,
   restTimer,
   foldTimer,
   lastPillWidth = 0,
+  lastPillHeight = 0,
   fitFrame = 0,
   draftFrame = 0,
   draftHeight = 52,
@@ -112,11 +131,17 @@ function fitPill() {
       return sum + (w ? w + 3 : 0)
     }, 0)
     const waveWidth = $('.wave').offsetWidth
-    const width = Math.max(100, Math.min(332, Math.ceil((label + buttons + (waveWidth ? waveWidth + 7 : 0) + 26) / 2) * 2))
-    if (width === lastPillWidth) return
+    const pipVisible = !!$('#vision-pip') && !$('#vision-pip').hidden
+    const { width, height } = compactPillSize(
+      label + buttons + (waveWidth ? waveWidth + 7 : 0) + 26,
+      pipVisible,
+    )
+    if (width === lastPillWidth && height === lastPillHeight) return
     lastPillWidth = width
-    send('resize_widget', { view: 'compact', width }).catch(() => {
+    lastPillHeight = height
+    send('resize_widget', { view: 'compact', width, height }).catch(() => {
       lastPillWidth = 0
+      lastPillHeight = 0
     })
   })
 }
@@ -195,6 +220,7 @@ function setWidgetView(next, native = false) {
   $('#widget-drawer').hidden = !expanded
   $('.feed-toggle').setAttribute('aria-pressed', String(expanded))
   lastPillWidth = 0
+  lastPillHeight = 0
   draftHeight = 52
   draftWidth = 0
   if (next === 'compact' || resting || bar) {
@@ -212,12 +238,20 @@ function setWidgetView(next, native = false) {
   }
   // Runtime view events follow the corresponding native window resize.
   if (native) fitDraft()
-  else
-    send('resize_widget', { view: next }).then(fitDraft).catch(() => {
+  else {
+    const pipVisible = next === 'compact' && !!$('#vision-pip') && !$('#vision-pip').hidden
+    const resizePayload =
+      next === 'compact'
+        ? pipVisible
+          ? { view: 'compact', width: COMPACT_PIP_MIN_WIDTH, height: COMPACT_PIP_HEIGHT }
+          : { view: 'compact', height: COMPACT_PILL_HEIGHT }
+        : { view: next }
+    send('resize_widget', resizePayload).then(fitDraft).catch(() => {
       if (widgetView !== next) return
       setWidgetView(previous, true)
       notify('Could not resize controls. Open the console for details.', true)
     })
+  }
 }
 function scrollToReply() {
   if (widgetView !== 'expanded') return
@@ -280,6 +314,7 @@ function minimizeForTask(activity) {
   compactError = false
   permissionIssue = ''
   lastPillWidth = 0
+  lastPillHeight = 0
   setWidgetView('compact', true)
   workStatus(activity)
 }
@@ -311,8 +346,417 @@ async function refreshChats() {
   if (version === feedVersion) showChats(index)
 }
 async function changeChat(action, id) {
-  if (action === 'new_chat' && floating && voice.open) await voice.end()
+  if (action === 'new_chat' && floating && voice.open) {
+    await vision?.stop()
+    await voice.end()
+  }
   await send(action, id === undefined ? {} : { id })
+}
+function visionSummaryLabel(v = {}) {
+  if (v.shielded && v.camera) return 'Camera · Screen shielded'
+  if (v.shielded && v.screen) return 'Shielded'
+  if (v.camera && v.screen) return 'Camera + Screen'
+  if (v.camera) return 'Live Camera'
+  if (v.screen) return 'Live Screen'
+  return ''
+}
+function renderWidgetVisionPreview(preview = {}) {
+  if (!floating) return
+  const pip = $('#vision-pip')
+  if (!pip) return
+  const active = !!(preview.camera || preview.screen)
+  const wasHidden = pip.hidden
+  pip.hidden = !active
+  $('.instrument')?.classList.toggle('has-vision', active)
+  pip.classList.toggle('dual', !!(preview.camera && preview.screen && !preview.shielded))
+  pip.classList.toggle('shielded', !!(preview.screen && preview.shielded))
+  const video = $('#vision-cam-video')
+  if (video) {
+    if (preview.camera && preview.stream) {
+      video.muted = true
+      video.playsInline = true
+      video.autoplay = true
+      if (video.srcObject !== preview.stream) {
+        video.srcObject = preview.stream
+        video.addEventListener?.(
+          'loadedmetadata',
+          () => {
+            if (video.srcObject === preview.stream && video.paused) video.play?.().catch?.(() => {})
+          },
+          { once: true },
+        )
+      }
+      video.hidden = false
+      video.play?.().catch?.(() => {})
+    } else {
+      if (video.srcObject) {
+        video.pause?.()
+        video.srcObject = null
+      }
+      video.hidden = true
+    }
+  }
+  const img = $('#vision-screen-img')
+  if (img) {
+    if (preview.screen && !preview.shielded && preview.screenDataUrl) {
+      img.src = preview.screenDataUrl
+      img.hidden = false
+    } else {
+      img.removeAttribute('src')
+      img.hidden = true
+    }
+  }
+  const shieldLayer = $('#vision-shield-layer')
+  if (shieldLayer) {
+    shieldLayer.hidden = !(preview.screen && preview.shielded && !preview.camera)
+    const reasonEl = $('#vision-shield-reason')
+    if (reasonEl) reasonEl.textContent = plain(preview.reason || 'Private window hidden')
+  }
+  const shieldChip = $('#vision-shield-chip')
+  if (shieldChip) {
+    shieldChip.hidden = !(preview.screen && preview.shielded && preview.camera)
+    shieldChip.title = plain(preview.reason || 'Private window hidden')
+  }
+  const label = $('#vision-pip-label')
+  if (label) label.textContent = visionSummaryLabel(preview) || 'Live Vision'
+  if (widgetView === 'compact' && (wasHidden !== pip.hidden || active)) fitPill()
+}
+function renderConsoleVisionPreview() {
+  if (!main) return
+  const card = $('#console-vision-preview')
+  if (!card) return
+  const active = connected && !!(visionState.camera || visionState.screen)
+  card.hidden = !active
+  const img = $('#console-vision-img')
+  const placeholder = $('#console-vision-placeholder')
+  const placeholderText = $('#console-vision-placeholder-text')
+  const shield = $('#console-vision-shield')
+  const shieldReason = $('#console-vision-shield-reason')
+  const shieldChip = $('#console-vision-shield-chip')
+  if (!active) {
+    if (img) {
+      img.removeAttribute('src')
+      img.hidden = true
+    }
+    if (placeholder) placeholder.hidden = true
+    if (shield) shield.hidden = true
+    if (shieldChip) shieldChip.hidden = true
+    return
+  }
+  const shielded = !!(visionState.screen && visionState.shielded)
+  const screenOnlyShielded = shielded && !visionState.camera
+  const dualShielded = shielded && visionState.camera
+  const jpeg = !screenOnlyShielded ? consoleVisionPreviewState.jpeg : ''
+  card.classList.toggle('shielded', shielded)
+  card.classList.toggle('dual', !!(visionState.camera && visionState.screen && !shielded))
+  if (img) {
+    if (jpeg) {
+      const nextSrc = 'data:image/jpeg;base64,' + jpeg
+      if (img.getAttribute('src') !== nextSrc) img.src = nextSrc
+      img.hidden = false
+    } else {
+      img.removeAttribute('src')
+      img.hidden = true
+    }
+  }
+  if (shield) {
+    shield.hidden = !screenOnlyShielded
+    if (shieldReason) shieldReason.textContent = plain(visionState.reason || 'Private window hidden')
+  }
+  if (shieldChip) {
+    shieldChip.hidden = !dualShielded
+    shieldChip.title = plain(visionState.reason || 'Private window hidden')
+  }
+  if (placeholder) {
+    placeholder.hidden = !!jpeg || screenOnlyShielded
+    if (placeholderText) {
+      placeholderText.textContent =
+        visionState.camera && visionState.screen
+          ? 'Starting camera & screen…'
+          : visionState.camera
+            ? 'Starting camera…'
+            : 'Starting screen preview…'
+    }
+  }
+  const label = $('#console-vision-preview-label')
+  if (label) label.textContent = visionSummaryLabel(visionState) || 'Live Vision'
+  const glyph = $('#console-vision-preview-icon')
+  if (glyph) {
+    glyph.innerHTML = icon(shielded ? 'shield-check' : visionState.camera ? 'video-camera' : 'monitor-play')
+  }
+}
+function renderConsoleVisionPill() {
+  if (!main) return
+  const pill = $('#console-vision-pill')
+  if (!pill) return
+  const previewCard = $('#console-vision-preview')
+  const active = connected && !!(visionState.camera || visionState.screen)
+  pill.hidden = !active || !!previewCard
+  if (pill.hidden) return
+  const shielded = !!(visionState.screen && visionState.shielded)
+  pill.classList.toggle('shielded', shielded)
+  const label = $('#console-vision-label')
+  if (label) label.textContent = visionSummaryLabel(visionState) || 'Live Vision'
+  pill.title = shielded && visionState.reason ? plain(visionState.reason) : visionSummaryLabel(visionState)
+  const glyph = pill.querySelector('.console-vision-icon')
+  if (glyph) {
+    glyph.innerHTML = icon(shielded ? 'shield-check' : visionState.camera ? 'video-camera' : 'monitor-play')
+  }
+}
+function renderOverlayVisionPill() {
+  if (surface !== 'overlay') return
+  const pill = $('#overlay-vision-pill')
+  if (!pill) return
+  const targetMode = !$('.reticle')?.hidden || !$('.label')?.hidden
+  const active = !targetMode && !!(visionState.camera || visionState.screen)
+  pill.hidden = !active
+  if (!active) return
+  const shielded = !!(visionState.screen && visionState.shielded)
+  pill.classList.toggle('shielded', shielded)
+  const text = $('#overlay-vision-text')
+  if (text) text.textContent = visionSummaryLabel(visionState) || 'Live Vision'
+  const glyph = $('#overlay-vision-icon')
+  if (glyph) {
+    glyph.innerHTML = icon(shielded ? 'shield-check' : visionState.camera ? 'video-camera' : 'monitor-play')
+  }
+}
+function hideOverlayReticle() {
+  if (surface !== 'overlay') return
+  const reticle = $('.reticle')
+  const label = $('.label')
+  if (reticle) reticle.hidden = true
+  if (label) label.hidden = true
+}
+function hideOverlayTakeover() {
+  if (surface !== 'overlay') return
+  clearTimeout(overlayTakeoverTimer)
+  overlayTakeoverTimer = null
+  const toast = $('#overlay-takeover')
+  if (toast) {
+    toast.hidden = true
+    toast.classList.remove('fading')
+  }
+}
+function clearOverlayAnnotations() {
+  if (surface !== 'overlay') return
+  for (const item of overlayAnnotations) {
+    clearTimeout(item.fadeTimer)
+    clearTimeout(item.removeTimer)
+  }
+  overlayAnnotations = []
+  const svg = $('#skydive-svg')
+  const labels = $('#skydive-labels')
+  if (svg) svg.replaceChildren()
+  if (labels) labels.replaceChildren()
+}
+function renderOverlayAnnotations() {
+  if (surface !== 'overlay') return
+  const svg = $('#skydive-svg')
+  const labels = $('#skydive-labels')
+  if (!svg || !labels) return
+  const vw = Math.max(1, window.innerWidth || 1280)
+  const vh = Math.max(1, window.innerHeight || 720)
+  svg.setAttribute('viewBox', `0 0 ${vw} ${vh}`)
+  svg.setAttribute('width', String(vw))
+  svg.setAttribute('height', String(vh))
+  const svgParts = [
+    '<defs><filter id="skydive-glow" x="-40%" y="-40%" width="180%" height="180%"><feDropShadow dx="0" dy="3" stdDeviation="6" flood-opacity="0.52"/></filter></defs>',
+  ]
+  const labelParts = []
+  for (const ann of overlayAnnotations) {
+    const cx = Math.max(28, Math.min(vw - 28, ann.x * vw))
+    const cy = Math.max(28, Math.min(vh - 28, ann.y * vh))
+    const bw = ann.w > 0 ? Math.max(44, Math.min(vw - 28, ann.w * vw)) : 0
+    const bh = ann.h > 0 ? Math.max(36, Math.min(vh - 28, ann.h * vh)) : 0
+    const cls = `skydive-item${ann.persist ? ' pinned' : ''}${ann.fading ? ' fading' : ''}`
+    let labelX = cx
+    let labelY = cy - 58
+    if (ann.style === 'box') {
+      const rw = bw || 176
+      const rh = bh || 84
+      const rx = Math.max(14, Math.min(vw - rw - 14, cx - rw / 2))
+      const ry = Math.max(14, Math.min(vh - rh - 14, cy - rh / 2))
+      svgParts.push(
+        `<g class="${cls} skydive-box" filter="url(#skydive-glow)">` +
+          `<rect class="skydive-box-fill" x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="14" ry="14"/>` +
+          `<rect class="skydive-box-stroke" x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="14" ry="14"/>` +
+          `</g>`,
+      )
+      labelX = rx + rw / 2
+      labelY = ry > 64 ? ry - 20 : ry + rh + 32
+    } else if (ann.style === 'arrow') {
+      const fromRight = cx > vw * 0.65
+      const fromBottom = cy > vh * 0.68
+      const sx = cx + (fromRight ? -94 : 94)
+      const sy = cy + (fromBottom ? -76 : 76)
+      const angle = Math.atan2(cy - sy, cx - sx)
+      const headLen = 19
+      const ax1 = cx - headLen * Math.cos(angle - 0.45)
+      const ay1 = cy - headLen * Math.sin(angle - 0.45)
+      const ax2 = cx - headLen * Math.cos(angle + 0.45)
+      const ay2 = cy - headLen * Math.sin(angle + 0.45)
+      const ctrlX = (sx + cx) / 2 + (fromRight ? -12 : 12)
+      const ctrlY = (sy + cy) / 2 - 16
+      svgParts.push(
+        `<g class="${cls} skydive-arrow" filter="url(#skydive-glow)">` +
+          `<circle class="skydive-dot-pulse" cx="${cx}" cy="${cy}" r="18"/>` +
+          `<circle class="skydive-dot-core" cx="${cx}" cy="${cy}" r="5.5"/>` +
+          `<path class="skydive-arrow-shaft" d="M ${sx} ${sy} Q ${ctrlX} ${ctrlY} ${cx} ${cy}"/>` +
+          `<path class="skydive-arrow-head" d="M ${ax1} ${ay1} L ${cx} ${cy} L ${ax2} ${ay2}"/>` +
+          `</g>`,
+      )
+      labelX = sx
+      labelY = fromBottom ? sy - 22 : sy + 26
+    } else {
+      const r = bw || bh ? Math.max(28, Math.min(220, Math.max(bw, bh) / 2)) : 46
+      svgParts.push(
+        `<g class="${cls} skydive-circle" filter="url(#skydive-glow)">` +
+          `<circle class="skydive-ring-halo" cx="${cx}" cy="${cy}" r="${r + 12}"/>` +
+          `<circle class="skydive-ring-main" cx="${cx}" cy="${cy}" r="${r}"/>` +
+          `<circle class="skydive-dot-core" cx="${cx}" cy="${cy}" r="5"/>` +
+          `</g>`,
+      )
+      labelX = cx
+      labelY = cy - r > 68 ? cy - r - 24 : cy + r + 32
+    }
+    if (ann.label) {
+      const clampedX = Math.max(120, Math.min(vw - 120, labelX))
+      const clampedY = Math.max(40, Math.min(vh - 40, labelY))
+      labelParts.push(
+        `<div class="skydive-pill${ann.persist ? ' pinned' : ''}${ann.fading ? ' fading' : ''}" style="left:${Math.round(clampedX)}px;top:${Math.round(clampedY)}px">${safe(plain(ann.label))}</div>`,
+      )
+    }
+  }
+  svg.innerHTML = svgParts.join('')
+  labels.innerHTML = labelParts.join('')
+}
+function addOverlayAnnotation(payload = {}) {
+  if (surface !== 'overlay') return
+  hideOverlayReticle()
+  hideOverlayTakeover()
+  renderOverlayVisionPill()
+  const x = Number(payload.x)
+  const y = Number(payload.y)
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return
+  const norm = (v, dim) => (v > 1 ? Math.max(0, Math.min(1, v / Math.max(1, dim))) : Math.max(0, Math.min(1, v)))
+  const vw = window.innerWidth || 1280
+  const vh = window.innerHeight || 720
+  const rawTtl = payload.ttl_ms
+  const persist =
+    payload.persist === true ||
+    (rawTtl !== undefined && rawTtl !== null && rawTtl !== '' && Number(rawTtl) === 0)
+  const ttl = persist ? 0 : Math.max(800, Math.min(15000, Number(rawTtl) || 4500))
+  const style = ['circle', 'box', 'arrow'].includes(payload.style) ? payload.style : 'circle'
+  const item = {
+    id: overlayNextId++,
+    x: norm(x, vw),
+    y: norm(y, vh),
+    w: Number(payload.w) > 0 ? norm(Number(payload.w), vw) : 0,
+    h: Number(payload.h) > 0 ? norm(Number(payload.h), vh) : 0,
+    label: typeof payload.label === 'string' ? payload.label.slice(0, 120) : '',
+    style,
+    persist,
+    fading: false,
+    fadeTimer: null,
+    removeTimer: null,
+  }
+  if (persist) {
+    overlayAnnotations = overlayAnnotations.filter((entry) => {
+      if (!entry.persist) return true
+      clearTimeout(entry.fadeTimer)
+      clearTimeout(entry.removeTimer)
+      return false
+    })
+  }
+  while (overlayAnnotations.length >= 6) {
+    const oldest = overlayAnnotations.shift()
+    clearTimeout(oldest.fadeTimer)
+    clearTimeout(oldest.removeTimer)
+  }
+  if (!persist) {
+    item.fadeTimer = setTimeout(() => {
+      item.fading = true
+      renderOverlayAnnotations()
+    }, Math.max(300, ttl - 380))
+    item.removeTimer = setTimeout(() => {
+      overlayAnnotations = overlayAnnotations.filter((entry) => entry.id !== item.id)
+      renderOverlayAnnotations()
+    }, ttl)
+  }
+  overlayAnnotations.push(item)
+  renderOverlayAnnotations()
+}
+function showOverlayTakeover(message = "You're in control") {
+  if (surface !== 'overlay') return
+  clearOverlayAnnotations()
+  hideOverlayReticle()
+  renderOverlayVisionPill()
+  const toast = $('#overlay-takeover')
+  if (!toast) return
+  const text = $('#overlay-takeover-text')
+  if (text) text.textContent = plain(message || "You're in control")
+  toast.classList.remove('fading')
+  toast.hidden = false
+  clearTimeout(overlayTakeoverTimer)
+  overlayTakeoverTimer = setTimeout(() => {
+    toast.classList.add('fading')
+    overlayTakeoverTimer = setTimeout(() => {
+      toast.hidden = true
+      toast.classList.remove('fading')
+      overlayTakeoverTimer = null
+    }, 320)
+  }, 2000)
+}
+async function toggleVision(source) {
+  if (preferenceChange) await preferenceChange
+  if (floating) {
+    await triggerVisionSource({
+      source,
+      service: state?.prefs?.voice,
+      localOnly: !!state?.prefs?.local_only,
+      voice,
+      vision,
+      startVoice: toggleVoice,
+    })
+    renderStatus()
+    return
+  }
+  if (source === 'stop') {
+    if (connected) await send('vision_toggle', { source })
+    return
+  }
+  if (state?.prefs?.local_only) throw Error('Device only keeps live video off.')
+  if (!visionVoice(state?.prefs?.voice)) throw Error('Live vision requires Gemini Live or Gemini Live Duplex.')
+  if (!connected) {
+    if (!state?.keys?.google) {
+      await voiceUI.choose()
+      return
+    }
+    await send('voice_toggle')
+  }
+  await send('vision_toggle', { source })
+}
+async function applyVisionCommand(payload = {}) {
+  if (!floating || !vision) return
+  const { source, enabled } = payload
+  if ((source !== 'camera' && source !== 'screen') || typeof enabled !== 'boolean') return
+  if (preferenceChange) await preferenceChange
+  if (enabled) {
+    if (state?.prefs?.local_only) return
+    if (!visionVoice(state?.prefs?.voice)) return
+    if (!voice?.open || !voice?.id) return
+    if (vision.sessionId !== voice.id) vision.attach(voice.id)
+    if (source === 'camera') {
+      if (!vision.camera) await vision.setCamera(true)
+    } else if (!vision.screen) {
+      await vision.setScreen(true)
+    }
+  } else if (source === 'camera') {
+    if (vision.camera) await vision.setCamera(false)
+  } else if (vision.screen) {
+    await vision.setScreen(false)
+  }
+  renderStatus()
 }
 let feedFrame = 0,
   lastMicIcon = ''
@@ -478,6 +922,12 @@ function renderAccess(errorText = '') {
   if (main) {
     const access = desktopAccess(state.permissions)
     const prompt = accessPrompt({ ...state, prefs: { screen: true } }, '', true)
+    const summary = permissionSummary(state.permissions)
+    const countEl = $('#setup-perm-count')
+    if (countEl) {
+      countEl.textContent = summary.allReady ? 'All 5 ready' : `${summary.readyCount}/${summary.totalCount}`
+      countEl.dataset.complete = String(summary.allReady)
+    }
     $('#access-hint').textContent = prompt.hint
     $('#access-steps').innerHTML = access.ready
       ? `<span class="access-ready">${icon('check-circle')} Ready</span>`
@@ -499,9 +949,11 @@ function renderAccess(errorText = '') {
   banner.hidden = !setup && (!prompt.label || widgetView !== 'expanded')
   if (banner.hidden) return
   const hint = prompt.hint
+  const missingStep = firstMissingPermission(state, permissionIssue)
+  const guidedBtn = `<button type="button" class="soft" data-action="open-permissions-wizard" data-step="${safe(missingStep)}">Guided setup</button>`
   const buttons = prompt.enable
-    ? '<button type="button" class="primary" data-action="enable-screen">Enable desktop</button>'
-    : permissionButtons(prompt.steps) + (prompt.reveal ? revealButton : '')
+    ? '<button type="button" class="primary" data-action="enable-screen">Enable desktop</button>' + guidedBtn
+    : permissionButtons(prompt.steps) + (prompt.reveal ? revealButton : '') + guidedBtn
   banner.innerHTML = `<span>${safe(hint)}</span><div class="banner-actions">${buttons}${setup ? '<button type="button" class="soft" data-action="compose">Done</button>' : ''}</div>`
 }
 async function chooseMode(mode, setup = false) {
@@ -761,6 +1213,8 @@ function renderStatus() {
       : 'Screen off'
     $('.voice-screen-link span').textContent = $('#model-state').textContent
     for (const link of all('.screen-link')) link.classList.toggle('sharing', !!state.prefs.screen)
+    renderConsoleVisionPreview()
+    renderConsoleVisionPill()
   }
   voiceUI?.update()
   waylandSelects?.sync()
@@ -835,6 +1289,7 @@ function renderSettings(data) {
   }
   renderAccess()
   renderStatus()
+  if (main) permissionsWizard?.sync(state)
   if (waitingForGrant && state.prefs.screen && desktopReady()) compose()
   if (floating && widgetView === 'welcome' && p.onboarded) compose()
 }
@@ -847,8 +1302,15 @@ async function save(patch, expected = state.settings_id) {
   await send('prefs', { expected, draft: { ...state.prefs, ...patch } })
   await refresh()
 }
-function showConsole(tab, panel) {
-  return send('show', { surface: 'console', tab, panel })
+function showConsole(tab, panel, step) {
+  return send('show', { surface: 'console', tab, panel, ...(step ? { step } : {}) })
+}
+async function openWidgetPermissionsWizard(step = '') {
+  try {
+    await send('open_permissions_wizard', step ? { step } : {})
+  } catch {
+    await showConsole('connections', 'permissions_wizard', step)
+  }
 }
 let restartingFishVoice = false
 async function restartFishVoice(id, next) {
@@ -917,14 +1379,17 @@ async function toggleVoice() {
     await send('voice_toggle')
     return
   }
-  if (voice.open) await voice.end()
-  else {
+  if (voice.open) {
+    await vision?.stop()
+    await voice.end()
+  } else {
     await dismissIntro()
     compactResult = ''
     compactError = false
     permissionIssue = ''
     if (widgetView !== 'expanded') setWidgetView('compact')
     await voice.start(p, navigator.platform.includes('Mac'))
+    if (voice.open && voice.id) vision?.attach(voice.id)
   }
 }
 function started({ req_id: id, goal, desktop, widget }) {
@@ -1181,15 +1646,42 @@ function event(kind, payload) {
   if (kind === 'theme') return applyTheme(payload)
   if (surface === 'overlay') {
     if (kind === 'label' || kind === 'focus_target') {
+      clearOverlayAnnotations()
+      hideOverlayTakeover()
       const isLabel = kind === 'label'
       $('.reticle').hidden = isLabel
       $('.label').hidden = !isLabel
+      renderOverlayVisionPill()
       if (isLabel) {
         $('.label').textContent = plain(payload.message)
         return
       }
       $('.reticle span').textContent = String(payload.step || 1).padStart(2, '0')
       $('.reticle').dataset.phase = payload.phase
+    } else if (kind === 'overlay_annotate') {
+      addOverlayAnnotation(payload)
+    } else if (kind === 'overlay_clear') {
+      clearOverlayAnnotations()
+      if (!payload.keep_takeover) hideOverlayTakeover()
+      hideOverlayReticle()
+    } else if (kind === 'vision_state') {
+      visionState = {
+        camera: payload.camera !== undefined ? !!payload.camera : visionState.camera,
+        screen: payload.screen !== undefined ? !!payload.screen : visionState.screen,
+        shielded: !!payload.shielded,
+        reason: payload.reason || '',
+      }
+      renderOverlayVisionPill()
+    } else if (kind === 'overlay_takeover') {
+      showOverlayTakeover(payload.message || "You're in control")
+    } else if (kind === 'halt') {
+      clearOverlayAnnotations()
+      hideOverlayTakeover()
+      hideOverlayReticle()
+      if (payload.end_voice !== false) {
+        visionState = { camera: false, screen: false, shielded: false, reason: '' }
+        renderOverlayVisionPill()
+      }
     }
     return
   }
@@ -1289,10 +1781,13 @@ function event(kind, payload) {
       ui?.halt()
       ui?.config.stopPreview()
       if (payload.end_voice !== false) {
+        if (vision) void vision.stop()
         if (voice) voice.end()
         connected = false
         voiceSession = ''
         voiceText = ''
+        visionState = { camera: false, screen: false, shielded: false, reason: '' }
+        consoleVisionPreviewState = { jpeg: '', camera: false, screen: false, shielded: false, reason: '' }
       }
       statusStep = ''
       if (state) {
@@ -1311,6 +1806,7 @@ function event(kind, payload) {
       clearTimeout(restTimer)
       if (payload.view === 'compact') {
         lastPillWidth = 0
+        lastPillHeight = 0
         setWidgetView('compact', true)
         fitPill()
       } else {
@@ -1323,6 +1819,11 @@ function event(kind, payload) {
       if (main) ui?.tab('session')
       break
     case 'navigate':
+      if (main && payload.panel === 'permissions_wizard') {
+        ui?.tab('connections', '', 'permissions')
+        permissionsWizard?.open({ step: payload.step || '' })
+        break
+      }
       ui?.tab(payload.tab, payload.goal, payload.panel, payload.proposal)
       if (main && payload.tab === 'session' && payload.panel === 'choose-voice') protect(null, voiceUI.choose)
       break
@@ -1342,6 +1843,69 @@ function event(kind, payload) {
     case 'voice_mute':
       if (floating) protect(null, () => voice.toggleMute())
       break
+    case 'vision_toggle':
+      if (floating) protect(null, () => toggleVision(payload.source || 'camera'))
+      break
+    case 'vision_command':
+      if (floating) protect(null, () => applyVisionCommand(payload))
+      break
+    case 'vision_frame':
+      if (floating) vision?.receiveScreenFrame(payload)
+      break
+    case 'vision_state':
+      visionState = {
+        camera: payload.camera !== undefined ? !!payload.camera : visionState.camera,
+        screen: payload.screen !== undefined ? !!payload.screen : visionState.screen,
+        shielded: !!payload.shielded,
+        reason: payload.reason || '',
+      }
+      if (main) {
+        const active = !!(visionState.camera || visionState.screen)
+        const screenOnlyShielded = !!(visionState.screen && visionState.shielded && !visionState.camera)
+        consoleVisionPreviewState = {
+          jpeg: active && !screenOnlyShielded ? consoleVisionPreviewState.jpeg : '',
+          camera: visionState.camera,
+          screen: visionState.screen,
+          shielded: visionState.shielded,
+          reason: visionState.reason,
+        }
+      }
+      if (floating && vision && payload.screen === false && vision.screen) {
+        void vision.setScreen(false)
+      }
+      renderStatus()
+      break
+    case 'vision_preview': {
+      if (!main) break
+      if (payload.id && voiceSession && payload.id !== voiceSession) break
+      const active = !!(payload.camera || payload.screen)
+      const shielded = !!(payload.screen && payload.shielded)
+      const screenOnlyShielded = shielded && !payload.camera
+      const jpeg =
+        active &&
+        !screenOnlyShielded &&
+        typeof payload.jpeg === 'string' &&
+        payload.jpeg.length <= MAX_PREVIEW_B64_CHARS
+          ? payload.jpeg
+          : ''
+      visionState = {
+        camera: !!payload.camera,
+        screen: !!payload.screen,
+        shielded,
+        reason: payload.reason !== undefined ? String(payload.reason || '') : visionState.reason,
+      }
+      consoleVisionPreviewState = {
+        jpeg,
+        camera: visionState.camera,
+        screen: visionState.screen,
+        shielded: visionState.shielded,
+        reason: visionState.reason,
+      }
+      renderConsoleVisionPreview()
+      renderConsoleVisionPill()
+      voiceUI?.update()
+      break
+    }
     case 'voice_toggle':
       if (floating) {
         const reqId = payload.reqId
@@ -1373,6 +1937,8 @@ function event(kind, payload) {
         muted = false
         inputLevel = outputLevel = 0
         voiceBands = {}
+        visionState = { camera: false, screen: false, shielded: false, reason: '' }
+        consoleVisionPreviewState = { jpeg: '', camera: false, screen: false, shielded: false, reason: '' }
       }
       renderStatus()
       break
@@ -1380,6 +1946,7 @@ function event(kind, payload) {
       if (floating && voice?.open && (!payload.id || payload.id === voice.id)) {
         voice.nudgeDirect?.()
         voiceUI?.sampleMeter()
+        if (vision && (vision.camera || vision.screen)) void vision.tick()
       }
       break
     case 'voice_meter':
@@ -1441,7 +2008,36 @@ function event(kind, payload) {
   }
 }
 async function init() {
-  if (main) ui = consoleUI({ send, notify, protect, ask, refresh, save, current: () => state })
+  if (main) {
+    permissionsWizard = createPermissionsWizard({
+      send,
+      save,
+      refresh,
+      current: () => state,
+      notify,
+      protect,
+      onPermissions: (perms, raw) => {
+        if (!state) return
+        state = {
+          ...state,
+          permissions: { ...state.permissions, ...perms },
+          ...(typeof raw?.can_reveal === 'boolean' ? { can_reveal: raw.can_reveal } : {}),
+        }
+        ui?.config.render(state)
+        renderAccess()
+      },
+    })
+    ui = consoleUI({
+      send,
+      notify,
+      protect,
+      ask,
+      refresh,
+      save,
+      current: () => state,
+      openPermissionsWizard: (step = '') => permissionsWizard?.open({ step }),
+    })
+  }
   if (floating)
     voice = new Conversation(send, (msg, t) => {
       if (t) {
@@ -1450,9 +2046,25 @@ async function init() {
       }
       if (msg && (msg !== voiceText || !voice.open)) {
         voiceText = msg
+        if (!voice.open) void vision?.stop()
         if (!voice.open && !['Voice off', 'Call ended'].includes(msg)) notify(msg, true)
         renderStatus()
       }
+    })
+  if (floating)
+    vision = new VisionSession({
+      send,
+      emitFrame: (b64) => voice?.sendVideoFrame(b64),
+      onStatus: (next) => {
+        visionState = {
+          camera: !!next.camera,
+          screen: !!next.screen,
+          shielded: !!next.shielded,
+          reason: next.reason || '',
+        }
+        renderStatus()
+      },
+      onPreview: renderWidgetVisionPreview,
     })
   if (floating) {
     widgetGesture($('.instrument'), send, notify)
@@ -1466,7 +2078,10 @@ async function init() {
         state.widget_width = width
       })
     }
-    window.addEventListener('pagehide', () => voice.end())
+    window.addEventListener('pagehide', () => {
+      void vision?.stop()
+      void voice.end()
+    })
     // WebKit may lay out the drawer one frame after the native resize.
     new ResizeObserver(scrollToReply).observe($('#widget-feed'))
   }
@@ -1479,7 +2094,10 @@ async function init() {
     },
     { target: surface },
   )
-  if (surface === 'overlay') return
+  if (surface === 'overlay') {
+    window.addEventListener('resize', renderOverlayAnnotations)
+    return
+  }
   if (surface === 'confirm') {
     document.onclick = (e) => {
       if (!e.isTrusted) return
@@ -1502,6 +2120,7 @@ async function init() {
     config: ui?.config,
     notify,
     readSpectra: () => floating ? voice.visualSpectra() : performance.now() - meterAt < 400 ? voiceBands : {},
+    readVision: () => (floating && vision ? vision.status() : visionState),
     read: () => {
       const { input, output } = floating
         ? voice.visualLevels()
@@ -1524,6 +2143,7 @@ async function init() {
         : showConsole(panel === 'choose-voice' ? 'session' : 'connections', panel),
   })
   await refresh()
+  if (main) permissionsWizard?.maybeAutoOpen(state)
   void protect(null, refreshChats)
   $('#chat-picker').onchange = (e) => protect(null, async () => {
     try {
@@ -1532,7 +2152,10 @@ async function init() {
       if (chats) $('#chat-picker').value = String(chats.active)
     }
   })
-  if (main) protect(null, ui.history)
+  if (main) {
+    protect(null, ui.history)
+    protect(null, () => ui.restoreVoiceHistory(voiceSession))
+  }
   else {
     // A slow or damaged history database must not block the microphone or composer.
     void protect(null, restoreFeed)
@@ -1567,7 +2190,7 @@ async function init() {
       return
     }
     const b = e.target.closest('button')
-    if (!b || b.closest('#dialog,#connections,#studio')) return
+    if (!b || b.closest('#dialog,#connections,#studio,#permissions-wizard')) return
     const { action, mode, perm, openTab } = b.dataset
     if (action === 'edit-request') {
       if (!lastRequest || b.dataset.request !== lastRequest.id) return
@@ -1634,8 +2257,14 @@ async function init() {
     }
     if (action === 'pick-model') return showModelPicker()
     if (action === 'history') return widgetView === 'expanded' ? compose() : setWidgetView('expanded')
+    if (action === 'open-permissions-wizard') {
+      const step = b.dataset.step || ''
+      if (main) permissionsWizard?.open({ step })
+      else protect(b, () => openWidgetPermissionsWizard(step))
+      return
+    }
     if (action === 'desktop-access') {
-      setWidgetView(widgetView === 'setup' ? 'compose' : 'setup')
+      protect(b, () => openWidgetPermissionsWizard(firstMissingPermission(state, permissionIssue)))
       return
     }
     if (action === 'start-yolo' && e.isTrusted) {
@@ -1687,12 +2316,16 @@ async function init() {
     if (action === 'widget') protect(null, () => send('show', { surface: 'widget' }))
     if (action === 'hide')
       protect(null, async () => {
+        if (vision) await vision.stop()
         if (voice?.open) await voice.end()
         await send('hide')
       })
     if (action === 'minimize-voice' && main) protect(null, () => send('voice_minimize'))
     if (action === 'mic') protect(null, toggleVoice)
     if (action === 'mute') protect(null, () => (floating ? voice.toggleMute() : send('voice_mute')))
+    if (action === 'vision-camera') protect(b, () => toggleVision('camera'))
+    if (action === 'vision-screen') protect(b, () => toggleVision('screen'))
+    if (action === 'vision-stop') protect(b, () => toggleVision('stop'))
     if (action === 'choose-voice')
       protect(null, () => {
         if (main && state.prefs.voice === 'fish_realtime' && $('#session').dataset.view !== 'voice') {

@@ -28,7 +28,8 @@ extern "C" {
     fn rd_permissions() -> i32;
     fn rd_drive_ready() -> bool;
     fn rd_listening() -> bool;
-    fn rd_request(kind: i32);
+    fn rd_request(kind: i32) -> bool;
+    fn rd_open_permissions_pane(section: *const c_char) -> bool;
     fn rd_listen(handler: extern "C" fn(bool));
     fn rd_focus(pid: i32, wid: u32) -> bool;
     fn rd_grok_prompt(pid: i32, chars: *const u16, count: i32, insert: bool) -> i32;
@@ -36,6 +37,9 @@ extern "C" {
     fn rd_hit(pid: i32, wid: u32, x: f64, y: f64) -> i32;
     fn rd_post_info(pid: i32) -> *mut c_char;
     fn rd_window_private(pid: i32, x: f64, y: f64, w: f64, h: f64) -> bool;
+    fn rd_focused_secure() -> bool;
+    fn rd_live_display_context() -> *mut c_char;
+    fn rd_capture_live(display: u32, max_edge: u32, max_bytes: usize) -> *mut c_char;
     fn rd_ax(pid: i32, x: f64, y: f64, w: f64, h: f64, expected: *const c_char) -> *mut c_char;
     fn rd_capture(
         wid: u32,
@@ -47,10 +51,16 @@ extern "C" {
         need_jpeg: bool,
     ) -> *mut c_char;
     fn rd_mouse(kind: i32, x: f64, y: f64, count: i32) -> bool;
+    fn rd_scroll(x: f64, y: f64, dy: i32, dx: i32) -> bool;
+    fn rd_cursor_location(x: *mut f64, y: *mut f64) -> bool;
     fn rd_key(code: i32, command: bool, value: *const u16, length: i32) -> bool;
+    fn rd_key_flags(code: i32, mask: u64) -> bool;
+    fn rd_skydive_point_guard(x: f64, y: f64) -> i32;
+    fn rd_skydive_focus_guard() -> i32;
     fn rd_open_url(url: *const c_char, app: *const c_char, background: bool) -> bool;
     fn rd_open_app(app: *const c_char) -> bool;
     fn rd_hide_app(app: *const c_char) -> bool;
+    fn rd_quit_app(app: *const c_char) -> i32;
     fn rd_set_volume(mode: i32, value: i32) -> i32;
     fn rd_window_action(pid: i32, wid: u32, action: i32, target_display: u32) -> bool;
 }
@@ -67,18 +77,52 @@ fn decode<T: DeserializeOwned>(raw: *mut c_char) -> Option<T> {
 static MONITOR: OnceLock<Arc<Interlock>> = OnceLock::new();
 static LISTENER_STATE: LazyLock<(Mutex<bool>, Condvar)> =
     LazyLock::new(|| (Mutex::new(false), Condvar::new()));
-static PERMS_CACHE: Mutex<Option<(Instant, Permissions)>> = Mutex::new(None);
 static SCAN: Mutex<()> = Mutex::new(());
 static CACHED_REGION: LazyLock<String> = LazyLock::new(|| {
     let [code] = decode::<[String; 1]>(unsafe { rd_region() }).unwrap_or_default();
     code
 });
-fn invalidate_perms_cache() {
-    if let Ok(mut g) = PERMS_CACHE.lock() {
-        *g = None;
+fn permission_spec(kind: &str) -> Result<(i32, &'static str)> {
+    Ok(match kind {
+        "capture" | "screen" | "screen_recording" => (1, "ScreenCapture"),
+        "accessibility" => (2, "Accessibility"),
+        "monitor" | "input" | "input_monitoring" => (3, "ListenEvent"),
+        "microphone" => (4, "Microphone"),
+        "camera" => (5, "Camera"),
+        _ => bail!("Unknown permission"),
+    })
+}
+fn open_privacy_settings(section: &str) {
+    if let Ok(c_section) = CString::new(section) {
+        if unsafe { rd_open_permissions_pane(c_section.as_ptr()) } {
+            return;
+        }
+    }
+    let url = format!("x-apple.systempreferences:com.apple.preference.security?Privacy_{section}");
+    if let Ok(c_url) = CString::new(url.as_str()) {
+        if unsafe { rd_open_url(c_url.as_ptr(), std::ptr::null(), false) } {
+            return;
+        }
+    }
+    if let Ok(mut child) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
 }
+static PHYSICAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHYSICAL_ESC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn physical_input_counts() -> (u64, u64) {
+    (
+        PHYSICAL_SEQ.load(std::sync::atomic::Ordering::Relaxed),
+        PHYSICAL_ESC_SEQ.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
 extern "C" fn physical(escape: bool) {
+    PHYSICAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if escape {
+        PHYSICAL_ESC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(lock) = MONITOR.get() {
         lock.event(escape)
     }
@@ -104,6 +148,62 @@ struct Pixels {
     #[serde(default)]
     digest: String,
     words: Vec<Target>,
+}
+#[derive(serde::Deserialize)]
+struct LiveDisplayContext {
+    display_id: u32,
+    bounds: Rect,
+    #[serde(default)]
+    windows: Vec<WindowInfo>,
+}
+#[derive(serde::Deserialize)]
+struct LivePixels {
+    jpeg: String,
+    #[serde(default)]
+    bounds: Rect,
+}
+fn live_window_shield_reason(windows: &[WindowInfo]) -> Option<&'static str> {
+    for win in windows {
+        let app_lower = win.app.to_ascii_lowercase();
+        if crate::guard::vault_window(win)
+            || matches!(
+                app_lower.as_str(),
+                "securityagent" | "passwords" | "keychain access"
+            )
+        {
+            return Some("Password manager visible");
+        }
+        if private_window(win) {
+            return Some("Private browser window visible");
+        }
+    }
+    None
+}
+fn live_screen_shield_reason(windows: &[WindowInfo]) -> Option<String> {
+    if unsafe { rd_focused_secure() } {
+        return Some("Password field focused".into());
+    }
+    if let Some(reason) = live_window_shield_reason(windows) {
+        return Some(reason.into());
+    }
+    if incognito_shield_enabled() {
+        for win in windows {
+            if crate::navigation::is_browser(&win.app)
+                && unsafe {
+                    rd_window_private(
+                        win.pid as i32,
+                        win.bounds.x,
+                        win.bounds.y,
+                        win.bounds.w,
+                        win.bounds.h,
+                    )
+                }
+            {
+                return Some("Private browser window visible".into());
+            }
+        }
+    }
+    None
 }
 fn capture(win: &WindowInfo, ocr: bool, need_jpeg: bool) -> Result<(Pixels, f64)> {
     let b = win.bounds;
@@ -334,6 +434,148 @@ fn title_change_only(before: &WindowInfo, after: &WindowInfo) -> bool {
         && before.title != after.title
 }
 
+const SKYDIVE_MOD_CMD: u64 = 1;
+const SKYDIVE_MOD_SHIFT: u64 = 2;
+
+/// Parse a safe keyboard key or shortcut chord into `(mac_keycode, modifier_mask)`.
+/// Strict allowlist: explicitly refuses dangerous system chords (`cmd+opt+esc`,
+/// `cmd+q`, `ctrl+cmd+q`, `cmd+shift+q`, power/sleep/eject, Spotlight, etc.).
+fn parse_skydive_chord(raw: &str) -> Result<(i32, u64)> {
+    let normalized = raw
+        .trim()
+        .to_ascii_lowercase()
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| match part {
+            "command" | "meta" | "super" => "cmd",
+            "control" => "ctrl",
+            "option" | "alt" => "opt",
+            "return" => "enter",
+            "esc" => "escape",
+            "del" | "delete" => "backspace",
+            "arrowup" => "up",
+            "arrowdown" => "down",
+            "arrowleft" => "left",
+            "arrowright" => "right",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    let spec = match normalized.as_str() {
+        // Safe single keys
+        "enter" => (36, 0),
+        "escape" => (53, 0),
+        "tab" => (48, 0),
+        "shift+tab" => (48, SKYDIVE_MOD_SHIFT),
+        "space" => (49, 0),
+        "backspace" => (51, 0),
+        "forward_delete" => (117, 0),
+        "up" => (126, 0),
+        "down" => (125, 0),
+        "left" => (123, 0),
+        "right" => (124, 0),
+        "home" => (115, 0),
+        "end" => (119, 0),
+        "pageup" | "page_up" => (116, 0),
+        "pagedown" | "page_down" => (121, 0),
+        // Safe editing, browser, and navigation Command chords
+        "cmd+a" => (0, SKYDIVE_MOD_CMD),
+        "cmd+c" => (8, SKYDIVE_MOD_CMD),
+        "cmd+v" => (9, SKYDIVE_MOD_CMD),
+        "cmd+x" => (7, SKYDIVE_MOD_CMD),
+        "cmd+z" => (6, SKYDIVE_MOD_CMD),
+        "cmd+shift+z" | "shift+cmd+z" => (6, SKYDIVE_MOD_CMD | SKYDIVE_MOD_SHIFT),
+        "cmd+f" => (3, SKYDIVE_MOD_CMD),
+        "cmd+s" => (1, SKYDIVE_MOD_CMD),
+        "cmd+r" => (15, SKYDIVE_MOD_CMD),
+        "cmd+l" => (37, SKYDIVE_MOD_CMD),
+        "cmd+t" => (17, SKYDIVE_MOD_CMD),
+        "cmd+shift+t" | "shift+cmd+t" => (17, SKYDIVE_MOD_CMD | SKYDIVE_MOD_SHIFT),
+        "cmd+w" => (13, SKYDIVE_MOD_CMD),
+        "cmd+n" => (45, SKYDIVE_MOD_CMD),
+        "cmd+[" => (33, SKYDIVE_MOD_CMD),
+        "cmd+]" => (30, SKYDIVE_MOD_CMD),
+        "cmd+=" | "cmd++" => (24, SKYDIVE_MOD_CMD),
+        "cmd+-" => (27, SKYDIVE_MOD_CMD),
+        "cmd+0" => (29, SKYDIVE_MOD_CMD),
+        "cmd+enter" => (36, SKYDIVE_MOD_CMD),
+        "cmd+left" => (123, SKYDIVE_MOD_CMD),
+        "cmd+right" => (124, SKYDIVE_MOD_CMD),
+        "cmd+up" => (126, SKYDIVE_MOD_CMD),
+        "cmd+down" => (125, SKYDIVE_MOD_CMD),
+        _ => bail!("Unsupported or unsafe key shortcut: {raw}"),
+    };
+    Ok(spec)
+}
+
+/// Convert scroll direction + magnitude (1..=10) into smooth Quartz wheel deltas `(dy, dx, steps)`.
+fn skydive_scroll_deltas(direction: &str, amount: i32) -> Result<(i32, i32, i32)> {
+    let steps = amount.clamp(1, 10);
+    let (dy, dx) = match direction.trim().to_ascii_lowercase().as_str() {
+        "up" => (2, 0),
+        "down" => (-2, 0),
+        "left" => (0, 2),
+        "right" => (0, -2),
+        _ => bail!("Unsupported scroll direction: {direction}"),
+    };
+    Ok((dy, dx, steps))
+}
+
+fn interpret_skydive_guard(code: i32, is_pointer: bool) -> Result<()> {
+    match code {
+        0 => Ok(()),
+        1 => bail!("Allow Accessibility in Desktop setup before sending desktop input."),
+        2 if is_pointer => bail!("Move Hover’s window away from the target before clicking."),
+        2 => bail!("Focus another app window before typing or pressing keys."),
+        3 => bail!("Blocked inside a password field or password manager."),
+        4 => bail!("Blocked inside an Incognito or private browser window."),
+        _ => bail!("Could not verify the target window for direct input."),
+    }
+}
+
+fn interpret_quit_status(app: &str, code: i32) -> Result<bool> {
+    match code {
+        1 => Ok(true),
+        0 => Ok(false),
+        -1 => bail!("Hover will not quit {app} because it is a protected app."),
+        -2 => bail!(
+            "{app} stayed open after Hover asked it to quit. Check for unsaved changes or a confirmation dialog."
+        ),
+        _ => bail!("Could not quit {app}."),
+    }
+}
+
+#[test]
+fn quit_status_maps_terminated_missing_protected_and_refused() {
+    assert!(interpret_quit_status("System Settings", 1).unwrap());
+    assert!(!interpret_quit_status("System Settings", 0).unwrap());
+    assert!(interpret_quit_status("Finder", -1)
+        .unwrap_err()
+        .to_string()
+        .contains("protected"));
+    assert!(interpret_quit_status("Notes", -2)
+        .unwrap_err()
+        .to_string()
+        .contains("stayed open"));
+    assert!(interpret_quit_status("Notes", -99).is_err());
+}
+
+#[test]
+fn permission_spec_maps_all_five_permissions_and_aliases() {
+    assert_eq!(permission_spec("capture").unwrap(), (1, "ScreenCapture"));
+    assert_eq!(permission_spec("screen").unwrap(), (1, "ScreenCapture"));
+    assert_eq!(
+        permission_spec("accessibility").unwrap(),
+        (2, "Accessibility")
+    );
+    assert_eq!(permission_spec("monitor").unwrap(), (3, "ListenEvent"));
+    assert_eq!(permission_spec("input").unwrap(), (3, "ListenEvent"));
+    assert_eq!(permission_spec("microphone").unwrap(), (4, "Microphone"));
+    assert_eq!(permission_spec("camera").unwrap(), (5, "Camera"));
+    assert!(permission_spec("unknown").is_err());
+}
+
 #[test]
 fn rescan_only_after_title_change_in_the_same_window() {
     let before = WindowInfo {
@@ -364,6 +606,133 @@ fn rescan_only_after_title_change_in_the_same_window() {
     assert!(!title_change_only(&before, &end));
 }
 
+#[test]
+fn live_screen_shield_blocks_vaults_and_incognito_windows() {
+    crate::guard::set_incognito_shield(true);
+    let normal = WindowInfo {
+        app: "Notes".into(),
+        title: "Meeting".into(),
+        ..Default::default()
+    };
+    let vault = WindowInfo {
+        app: "1Password".into(),
+        title: "All Items".into(),
+        ..Default::default()
+    };
+    let security_agent = WindowInfo {
+        app: "SecurityAgent".into(),
+        title: "Authenticate".into(),
+        ..Default::default()
+    };
+    let incognito = WindowInfo {
+        app: "Google Chrome".into(),
+        title: "New Incognito Tab".into(),
+        ..Default::default()
+    };
+    assert_eq!(live_window_shield_reason(&[normal.clone()]), None);
+    assert_eq!(
+        live_window_shield_reason(&[normal.clone(), vault.clone()]),
+        Some("Password manager visible")
+    );
+    assert_eq!(
+        live_window_shield_reason(&[security_agent]),
+        Some("Password manager visible")
+    );
+    assert_eq!(
+        live_window_shield_reason(&[normal.clone(), incognito.clone()]),
+        Some("Private browser window visible")
+    );
+    crate::guard::set_incognito_shield(false);
+    assert_eq!(live_window_shield_reason(&[normal, incognito]), None);
+    assert_eq!(
+        live_window_shield_reason(&[vault]),
+        Some("Password manager visible")
+    );
+    crate::guard::set_incognito_shield(true);
+}
+
+#[test]
+fn skydive_chord_allowlist_accepts_safe_shortcuts_and_refuses_system_chords() {
+    assert_eq!(parse_skydive_chord("enter").unwrap(), (36, 0));
+    assert_eq!(parse_skydive_chord("Return").unwrap(), (36, 0));
+    assert_eq!(parse_skydive_chord("esc").unwrap(), (53, 0));
+    assert_eq!(parse_skydive_chord("tab").unwrap(), (48, 0));
+    assert_eq!(parse_skydive_chord("shift+tab").unwrap(), (48, SKYDIVE_MOD_SHIFT));
+    assert_eq!(parse_skydive_chord("space").unwrap(), (49, 0));
+    assert_eq!(parse_skydive_chord("backspace").unwrap(), (51, 0));
+    assert_eq!(parse_skydive_chord("up").unwrap(), (126, 0));
+    assert_eq!(parse_skydive_chord("down").unwrap(), (125, 0));
+    assert_eq!(parse_skydive_chord("left").unwrap(), (123, 0));
+    assert_eq!(parse_skydive_chord("right").unwrap(), (124, 0));
+    assert_eq!(parse_skydive_chord("cmd+c").unwrap(), (8, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("Command + V").unwrap(), (9, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+w").unwrap(), (13, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+t").unwrap(), (17, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+l").unwrap(), (37, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+a").unwrap(), (0, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+z").unwrap(), (6, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+f").unwrap(), (3, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+r").unwrap(), (15, SKYDIVE_MOD_CMD));
+    assert_eq!(
+        parse_skydive_chord("cmd+shift+z").unwrap(),
+        (6, SKYDIVE_MOD_CMD | SKYDIVE_MOD_SHIFT)
+    );
+
+    // Explicitly dangerous or system chords must be refused
+    for forbidden in [
+        "cmd+opt+esc",
+        "cmd+option+escape",
+        "cmd+q",
+        "ctrl+cmd+q",
+        "cmd+shift+q",
+        "cmd+opt+power",
+        "power",
+        "sleep",
+        "eject",
+        "cmd+space",
+        "",
+    ] {
+        assert!(
+            parse_skydive_chord(forbidden).is_err(),
+            "expected {forbidden:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn skydive_scroll_deltas_clamp_and_validate_directions() {
+    assert_eq!(skydive_scroll_deltas("up", 4).unwrap(), (2, 0, 4));
+    assert_eq!(skydive_scroll_deltas("down", 20).unwrap(), (-2, 0, 10));
+    assert_eq!(skydive_scroll_deltas("left", 0).unwrap(), (0, 2, 1));
+    assert_eq!(skydive_scroll_deltas("right", 3).unwrap(), (0, -2, 3));
+    assert!(skydive_scroll_deltas("diagonal", 3).is_err());
+}
+
+#[test]
+fn skydive_guard_codes_report_clear_safety_messages() {
+    assert!(interpret_skydive_guard(0, true).is_ok());
+    assert!(interpret_skydive_guard(1, true)
+        .unwrap_err()
+        .to_string()
+        .contains("Accessibility"));
+    assert!(interpret_skydive_guard(2, true)
+        .unwrap_err()
+        .to_string()
+        .contains("Hover"));
+    assert!(interpret_skydive_guard(2, false)
+        .unwrap_err()
+        .to_string()
+        .contains("Focus another app"));
+    assert!(interpret_skydive_guard(3, true)
+        .unwrap_err()
+        .to_string()
+        .contains("password"));
+    assert!(interpret_skydive_guard(4, true)
+        .unwrap_err()
+        .to_string()
+        .contains("Incognito"));
+}
+
 impl DesktopDriver for Native {
     fn release_capture(&self) {
         unsafe { rd_release_capture() }
@@ -382,48 +751,22 @@ impl DesktopDriver for Native {
         unsafe { rd_drive_ready() }
     }
     fn permissions(&self) -> Permissions {
-        if let Ok(cache) = PERMS_CACHE.lock() {
-            if let Some((at, perms)) = *cache {
-                if at.elapsed() < Duration::from_millis(350) {
-                    return perms;
-                }
-            }
-        }
         let p = unsafe { rd_permissions() };
-        let perms = Permissions {
+        Permissions {
             capture: p & 1 != 0,
             accessibility: p & 2 != 0,
             monitor: p & 4 != 0,
             microphone: p & 8 != 0,
             monitor_allowed: p & 16 != 0,
-        };
-        if let Ok(mut cache) = PERMS_CACHE.lock() {
-            *cache = Some((Instant::now(), perms));
+            camera: p & 32 != 0,
         }
-        perms
     }
     fn permissions_page(&self, kind: &str) -> Result<()> {
-        invalidate_perms_cache();
-        let (id, section) = match kind {
-            "capture" => (1, "ScreenCapture"),
-            "accessibility" => (2, "Accessibility"),
-            "monitor" => (3, "ListenEvent"),
-            "microphone" => (4, "Microphone"),
-            _ => bail!("Unknown permission"),
-        };
-        unsafe { rd_request(id) };
-        let url =
-            format!("x-apple.systempreferences:com.apple.preference.security?Privacy_{section}");
-        if let Ok(c_url) = CString::new(url.as_str()) {
-            if unsafe { rd_open_url(c_url.as_ptr(), std::ptr::null(), false) } {
-                return Ok(());
-            }
+        let (id, section) = permission_spec(kind)?;
+        if unsafe { rd_request(id) } {
+            return Ok(());
         }
-        if let Ok(mut child) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
-            thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
+        open_privacy_settings(section);
         Ok(())
     }
     fn monitor(&self, lock: Arc<Interlock>) -> Result<()> {
@@ -432,7 +775,6 @@ impl DesktopDriver for Native {
         if unsafe { rd_listening() } {
             return Ok(());
         }
-        invalidate_perms_cache();
         let access = self.permissions();
         ensure!(
             access.accessibility || access.monitor_allowed,
@@ -454,7 +796,6 @@ impl DesktopDriver for Native {
                 active = g;
             }
             if unsafe { rd_listening() } {
-                invalidate_perms_cache();
                 return Ok(());
             }
             if !*active {
@@ -465,7 +806,6 @@ impl DesktopDriver for Native {
                         unsafe { rd_listen(physical) };
                         let (mu, cv) = &*LISTENER_STATE;
                         *mu.lock().unwrap() = false;
-                        invalidate_perms_cache();
                         cv.notify_all();
                     });
                 if let Err(err) = spawned {
@@ -478,7 +818,6 @@ impl DesktopDriver for Native {
         let deadline = Instant::now() + Duration::from_millis(400);
         loop {
             if unsafe { rd_listening() } {
-                invalidate_perms_cache();
                 return Ok(());
             }
             let active = mu.lock().unwrap();
@@ -491,11 +830,255 @@ impl DesktopDriver for Native {
             }
             let _ = cv.wait_timeout(active, rem.min(Duration::from_millis(10)));
         }
-        invalidate_perms_cache();
         bail!("{}", self.permissions().control_issue())
     }
     fn observe(&self, pixels: bool) -> Result<Frame> {
         self.read_window(pixels, None)
+    }
+    fn capture_live_screen(&self, max_edge: u32, max_bytes: usize) -> Result<LiveScreenFrame> {
+        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
+            .context("No active display available")?;
+        if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
+            self.release_capture();
+            return Ok(LiveScreenFrame {
+                jpeg: String::new(),
+                shielded: true,
+                reason,
+                display_bounds: ctx.bounds,
+            });
+        }
+        ensure!(
+            self.permissions().capture,
+            "Screen capture unavailable. Check Screen Recording permission."
+        );
+        let capped_edge = if max_edge == 0 {
+            1280
+        } else {
+            max_edge.min(2560)
+        };
+        let capped_bytes = if max_bytes == 0 { 44_000 } else { max_bytes };
+        let data: LivePixels =
+            decode(unsafe { rd_capture_live(ctx.display_id, capped_edge, capped_bytes) })
+                .context("Screen capture unavailable. Check Screen Recording permission.")?;
+        // Re-verify privacy right after capture so a newly opened password field
+        // or private window never leaks a frame.
+        if let Some(after) = decode::<LiveDisplayContext>(unsafe { rd_live_display_context() }) {
+            if let Some(reason) = live_screen_shield_reason(&after.windows) {
+                self.release_capture();
+                return Ok(LiveScreenFrame {
+                    jpeg: String::new(),
+                    shielded: true,
+                    reason,
+                    display_bounds: after.bounds,
+                });
+            }
+        } else if unsafe { rd_focused_secure() } {
+            self.release_capture();
+            return Ok(LiveScreenFrame {
+                jpeg: String::new(),
+                shielded: true,
+                reason: "Password field focused".into(),
+                display_bounds: ctx.bounds,
+            });
+        }
+        Ok(LiveScreenFrame {
+            jpeg: data.jpeg,
+            shielded: false,
+            reason: String::new(),
+            display_bounds: if data.bounds.valid() {
+                data.bounds
+            } else {
+                ctx.bounds
+            },
+        })
+    }
+    fn active_display_bounds(&self) -> Result<Rect> {
+        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
+            .context("No active display available")?;
+        ensure!(ctx.bounds.valid(), "Active display bounds are invalid");
+        Ok(ctx.bounds)
+    }
+    fn skydive_pointer(&self, x: f64, y: f64, kind: &str) -> Result<()> {
+        let mode = match kind.trim().to_ascii_lowercase().as_str() {
+            "click" => 0,
+            "double_click" => 1,
+            "right_click" => 2,
+            _ => bail!("Unsupported pointer action: {kind}"),
+        };
+        ensure!(
+            self.permissions().accessibility,
+            "Allow Accessibility in Desktop setup before sending clicks."
+        );
+        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
+            .context("No active display available")?;
+        if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
+            bail!("Blocked: {reason}");
+        }
+        let (gx, gy) = map_normalized_point(ctx.bounds, x, y)?;
+        interpret_skydive_guard(unsafe { rd_skydive_point_guard(gx, gy) }, true)?;
+        let send_mouse = |event_kind: i32, count: i32| -> Result<()> {
+            ensure!(
+                unsafe { rd_mouse(event_kind, gx, gy, count) },
+                "Pointer event failed"
+            );
+            Ok(())
+        };
+        send_mouse(6, 0)?;
+        thread::sleep(Duration::from_millis(8));
+        match mode {
+            0 => {
+                send_mouse(0, 1)?;
+                thread::sleep(Duration::from_millis(8));
+                send_mouse(1, 1)?;
+            }
+            1 => {
+                send_mouse(0, 1)?;
+                send_mouse(1, 1)?;
+                thread::sleep(Duration::from_millis(20));
+                send_mouse(0, 2)?;
+                send_mouse(1, 2)?;
+            }
+            2 => {
+                send_mouse(4, 1)?;
+                thread::sleep(Duration::from_millis(8));
+                send_mouse(5, 1)?;
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+    fn skydive_type(&self, text: &str) -> Result<()> {
+        ensure!(!text.is_empty(), "Nothing to type");
+        ensure!(
+            self.permissions().accessibility,
+            "Allow Accessibility in Desktop setup before typing."
+        );
+        interpret_skydive_guard(unsafe { rd_skydive_focus_guard() }, false)?;
+        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
+            .context("No active display available")?;
+        if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
+            bail!("Blocked: {reason}");
+        }
+        if let Ok(front) = top() {
+            if let Some(reason) = live_window_shield_reason(&[front]) {
+                bail!("Blocked: {reason}");
+            }
+        }
+        let flush_batch = |batch: &mut Vec<u16>| -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            ensure!(
+                unsafe { rd_key(0, false, batch.as_ptr(), batch.len() as i32) },
+                "Key event failed"
+            );
+            batch.clear();
+            Ok(())
+        };
+        let mut batch = Vec::with_capacity(16);
+        let mut sent = 0usize;
+        for ch in text.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            if ch == '\n' {
+                flush_batch(&mut batch)?;
+                ensure!(
+                    unsafe { rd_key(36, false, std::ptr::null(), 0) },
+                    "Key event failed"
+                );
+                continue;
+            }
+            if ch == '\t' {
+                flush_batch(&mut batch)?;
+                ensure!(
+                    unsafe { rd_key(48, false, std::ptr::null(), 0) },
+                    "Key event failed"
+                );
+                continue;
+            }
+            if batch.len() + ch.len_utf16() > 16 {
+                flush_batch(&mut batch)?;
+                sent += 16;
+                if sent.is_multiple_of(64) {
+                    interpret_skydive_guard(unsafe { rd_skydive_focus_guard() }, false)?;
+                }
+            }
+            batch.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+        }
+        flush_batch(&mut batch)?;
+        Ok(())
+    }
+    fn skydive_key(&self, chord: &str) -> Result<()> {
+        let (code, flags) = parse_skydive_chord(chord)?;
+        ensure!(
+            self.permissions().accessibility,
+            "Allow Accessibility in Desktop setup before sending shortcuts."
+        );
+        interpret_skydive_guard(unsafe { rd_skydive_focus_guard() }, false)?;
+        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
+            .context("No active display available")?;
+        if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
+            bail!("Blocked: {reason}");
+        }
+        if let Ok(front) = top() {
+            if let Some(reason) = live_window_shield_reason(&[front]) {
+                bail!("Blocked: {reason}");
+            }
+        }
+        ensure!(unsafe { rd_key_flags(code, flags) }, "Key event failed");
+        Ok(())
+    }
+    fn skydive_scroll(
+        &self,
+        x: Option<f64>,
+        y: Option<f64>,
+        direction: &str,
+        amount: i32,
+    ) -> Result<()> {
+        let (dy, dx, steps) = skydive_scroll_deltas(direction, amount)?;
+        ensure!(
+            self.permissions().accessibility,
+            "Allow Accessibility in Desktop setup before scrolling."
+        );
+        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
+            .context("No active display available")?;
+        if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
+            bail!("Blocked: {reason}");
+        }
+        let (gx, gy, move_first) = match (x, y) {
+            (Some(nx), Some(ny)) => {
+                let (gx, gy) = map_normalized_point(ctx.bounds, nx, ny)?;
+                (gx, gy, true)
+            }
+            (None, None) => {
+                let (mut cx, mut cy) = (0.0, 0.0);
+                ensure!(
+                    unsafe { rd_cursor_location(&mut cx, &mut cy) },
+                    "Could not read cursor location"
+                );
+                (cx, cy, false)
+            }
+            _ => bail!("Provide both x and y coordinates or neither for scrolling"),
+        };
+        interpret_skydive_guard(unsafe { rd_skydive_point_guard(gx, gy) }, true)?;
+        if move_first {
+            ensure!(
+                unsafe { rd_mouse(6, gx, gy, 0) },
+                "Pointer event failed"
+            );
+            thread::sleep(Duration::from_millis(6));
+        }
+        for step in 0..steps {
+            if step > 0 {
+                thread::sleep(Duration::from_millis(10));
+            }
+            ensure!(
+                unsafe { rd_scroll(gx, gy, dy, dx) },
+                "Scroll event failed"
+            );
+        }
+        Ok(())
     }
     fn observe_display(&self, display: u32, pixels: bool) -> Result<Frame> {
         self.read_window(pixels, Some(display))
@@ -767,6 +1350,11 @@ impl DesktopDriver for Native {
     fn hide_app(&self, app: &str) -> Result<bool> {
         let c_app = CString::new(app)?;
         Ok(unsafe { rd_hide_app(c_app.as_ptr()) })
+    }
+    fn close_app(&self, app: &str) -> Result<bool> {
+        let c_app = CString::new(app)?;
+        let status = unsafe { rd_quit_app(c_app.as_ptr()) };
+        interpret_quit_status(app, status)
     }
     fn window_action(&self, action: &str, display: Option<u32>) -> Result<String> {
         let code = match action {

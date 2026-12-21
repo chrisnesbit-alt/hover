@@ -669,11 +669,13 @@ impl DesktopDriver for Native {
             monitor: RUNNING.load(Ordering::Acquire),
             monitor_allowed: true,
             microphone: false,
+            camera: false,
         }
     }
     fn permissions_page(&self, kind: &str) -> Result<()> {
         let uri = match kind {
             "microphone" => "ms-settings:privacy-microphone",
+            "camera" => "ms-settings:privacy-webcam",
             "capture" => "ms-settings:privacy-graphicscaptureprogrammatic",
             "monitor" | "accessibility" => "ms-settings:easeofaccess-keyboard",
             _ => bail!("Unknown permission"),

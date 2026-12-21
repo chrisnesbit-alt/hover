@@ -485,8 +485,8 @@ fn explicit_ui_gestures_do_not_require_a_separate_cloud_router() {
 }
 #[test]
 fn fish_privacy_is_required_for_a_session() {
-    use reflexdesk::fish::valid_config;
-    let settings = json!({"private":true,"live":true,"duplex":true,"recording":false,"clients":true,"tools":6});
+    use reflexdesk::fish::{valid_config, TOOLS};
+    let settings = json!({"private":true,"live":true,"duplex":true,"recording":false,"clients":true,"tools":TOOLS.len()});
     assert!(valid_config(&settings));
     for k in ["private", "live", "duplex", "recording", "tools", "clients"] {
         let mut v = settings.clone();
@@ -1757,4 +1757,27 @@ fn nested_mac_rows_cannot_mask_a_unique_button_or_resolve_real_duplicates() {
     f.targets[1].protected = false;
     f.targets[1].role = "AXButton".into();
     assert!(decision::options_for(&f, &step).is_err());
+}
+
+#[test]
+fn skydive_act_is_a_client_tool_and_rejects_dangerous_shortcuts_or_control_chars() {
+    use reflexdesk::tools::{argument, fish_tool, TOOLS};
+    let idx = TOOLS
+        .iter()
+        .position(|(name, _, _)| *name == "skydive_act")
+        .expect("skydive_act registered");
+    let schema = fish_tool(idx);
+    assert_eq!(schema["tool_type"], "client");
+    assert_eq!(schema["parameters"]["additionalProperties"], false);
+    assert_eq!(schema["parameters"]["required"], json!(["action"]));
+    for dangerous in [
+        json!({"action": "key", "key": "cmd+opt+esc"}),
+        json!({"action": "key", "key": "cmd+q"}),
+        json!({"action": "key", "key": "ctrl+eject"}),
+        json!({"action": "type", "text": "line1\nline2"}),
+        json!({"action": "type", "text": "hidden\u{202e}text"}),
+        json!({"action": "open_app", "app": "../escape"}),
+    ] {
+        assert!(argument("skydive_act", &dangerous).is_err(), "{dangerous}");
+    }
 }

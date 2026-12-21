@@ -183,6 +183,7 @@ pub fn run(args: &[String]) -> i32 {
             ("Input monitoring", input_monitoring),
             ("Screen recording", report["permissions"]["capture"] == true),
             ("Microphone", report["permissions"]["microphone"] == true),
+            ("Camera", report["permissions"]["camera"] == true),
         ] {
             line(label, if ok { "yes" } else { "no" });
         }

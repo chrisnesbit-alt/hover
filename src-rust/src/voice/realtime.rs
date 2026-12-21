@@ -461,6 +461,7 @@ impl Captions {
                         call["name"].as_str(),
                         Some(
                             STOP | "run_desktop_task"
+                                | "skydive_act"
                                 | "research_with_firecrawl"
                                 | "generate_image"
                         )
@@ -1068,7 +1069,7 @@ mod tests {
         assert_eq!(session["fish"]["thinking"], true);
         assert_eq!(session["fish"]["no_backchannel"], false);
         let tools = session["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), TOOLS.len() + 3);
         assert!(tools.iter().any(|t| t["name"] == "look_up_saved_fact"));
         for t in tools {
             assert_eq!(t["type"], "function");
@@ -1081,7 +1082,7 @@ mod tests {
             for p in schema["properties"].as_object().unwrap().values() {
                 assert!(matches!(
                     p["type"].as_str(),
-                    Some("string" | "integer" | "number")
+                    Some("string" | "integer" | "number" | "boolean")
                 ));
             }
         }

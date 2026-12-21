@@ -7,7 +7,7 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::region;
+pub(crate) use macos::{physical_input_counts, region};
 #[cfg(target_os = "macos")]
 pub use macos::Native;
 #[cfg(windows)]
@@ -28,6 +28,10 @@ pub(crate) mod unsupported;
 pub(crate) use unsupported::open_browser;
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub use unsupported::Native;
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn physical_input_counts() -> (u64, u64) {
+    (0, 0)
+}
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn region() -> String {
     String::new()
@@ -301,6 +305,16 @@ pub struct Display {
     pub windows: Vec<WindowInfo>,
 }
 
+/// A single privacy-checked display frame for live 1 FPS vision streaming.
+/// When `shielded` is true, `jpeg` is always empty and zero pixels were captured.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct LiveScreenFrame {
+    pub jpeg: String,
+    pub shielded: bool,
+    pub reason: String,
+    pub display_bounds: Rect,
+}
+
 /// Two observations of one window. Titles and bounds change while a page
 /// loads or a window animates, so identity is the handle and its process.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -359,6 +373,26 @@ pub(crate) fn covers(
         && other.y + other.h > target.y
 }
 
+/// Map normalized `(0.0..=1.0)` display coordinates onto global screen points
+/// for a display's `Rect`, clamping the far edge by 1pt so `(1.0, 1.0)` stays
+/// inside the active monitor on multi-monitor setups.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn map_normalized_point(bounds: Rect, nx: f64, ny: f64) -> Result<(f64, f64)> {
+    ensure!(bounds.valid(), "Active display bounds are invalid");
+    ensure!(
+        nx.is_finite()
+            && ny.is_finite()
+            && (0.0..=1.0).contains(&nx)
+            && (0.0..=1.0).contains(&ny),
+        "Coordinates must be normalized between 0.0 and 1.0"
+    );
+    let max_x = (bounds.x + bounds.w - 1.0).max(bounds.x);
+    let max_y = (bounds.y + bounds.h - 1.0).max(bounds.y);
+    let gx = (bounds.x + nx * bounds.w).clamp(bounds.x, max_x);
+    let gy = (bounds.y + ny * bounds.h).clamp(bounds.y, max_y);
+    Ok((gx, gy))
+}
+
 pub trait DesktopDriver: Send + Sync + 'static {
     /// What this driver can do. Test drivers override it to model another host.
     fn supports(&self) -> Capabilities {
@@ -380,6 +414,30 @@ pub trait DesktopDriver: Send + Sync + 'static {
     }
     fn permissions_page(&self, kind: &str) -> Result<()>;
     fn observe(&self, pixels: bool) -> Result<Frame>;
+    fn capture_live_screen(&self, _max_edge: u32, _max_bytes: usize) -> Result<LiveScreenFrame> {
+        anyhow::bail!("Live screen capture is unavailable on this platform")
+    }
+    fn active_display_bounds(&self) -> Result<Rect> {
+        anyhow::bail!("Active display bounds are unavailable on this platform")
+    }
+    fn skydive_pointer(&self, _x: f64, _y: f64, _kind: &str) -> Result<()> {
+        anyhow::bail!("Direct pointer control is unavailable on this platform")
+    }
+    fn skydive_type(&self, _text: &str) -> Result<()> {
+        anyhow::bail!("Direct typing is unavailable on this platform")
+    }
+    fn skydive_key(&self, _chord: &str) -> Result<()> {
+        anyhow::bail!("Direct keyboard shortcuts are unavailable on this platform")
+    }
+    fn skydive_scroll(
+        &self,
+        _x: Option<f64>,
+        _y: Option<f64>,
+        _direction: &str,
+        _amount: i32,
+    ) -> Result<()> {
+        anyhow::bail!("Direct scrolling is unavailable on this platform")
+    }
     fn displays(&self, _list_windows: bool) -> Result<Vec<Display>> {
         anyhow::bail!("Display targeting is available on macOS")
     }
@@ -489,6 +547,9 @@ pub trait DesktopDriver: Send + Sync + 'static {
         anyhow::bail!("Window management is available on macOS")
     }
     fn hide_app(&self, _app: &str) -> Result<bool> {
+        Ok(false)
+    }
+    fn close_app(&self, _app: &str) -> Result<bool> {
         Ok(false)
     }
 }
@@ -705,5 +766,41 @@ mod window_rules {
                 ..a.clone()
             }
         ));
+    }
+    #[test]
+    fn normalized_points_map_cleanly_across_multi_monitor_bounds() {
+        // 5120x1440 ultrawide main display at origin
+        let main = r(0., 0., 5120., 1440.);
+        assert_eq!(map_normalized_point(main, 0.0, 0.0).unwrap(), (0.0, 0.0));
+        assert_eq!(
+            map_normalized_point(main, 0.5, 0.5).unwrap(),
+            (2560.0, 720.0)
+        );
+        // Far edge clamps 1pt inside the display so it never spills onto a neighbor.
+        assert_eq!(
+            map_normalized_point(main, 1.0, 1.0).unwrap(),
+            (5119.0, 1439.0)
+        );
+
+        // Secondary Retina display offset below/left with negative origin
+        let builtin = r(-1736., 1440., 1736., 1133.);
+        assert_eq!(
+            map_normalized_point(builtin, 0.0, 0.0).unwrap(),
+            (-1736.0, 1440.0)
+        );
+        assert_eq!(
+            map_normalized_point(builtin, 0.5, 0.5).unwrap(),
+            (-868.0, 2006.5)
+        );
+        assert_eq!(
+            map_normalized_point(builtin, 1.0, 1.0).unwrap(),
+            (-1.0, 2572.0)
+        );
+
+        // Reject out-of-range, NaN, and invalid display bounds
+        assert!(map_normalized_point(main, -0.01, 0.5).is_err());
+        assert!(map_normalized_point(main, 1.01, 0.5).is_err());
+        assert!(map_normalized_point(main, f64::NAN, 0.5).is_err());
+        assert!(map_normalized_point(r(0., 0., 0., 0.), 0.5, 0.5).is_err());
     }
 }

@@ -490,6 +490,14 @@ export class Conversation {
     }
     return false
   }
+  sendVideoFrame(base64Jpeg) {
+    if (!this.open || !this.ready || !this.id || typeof base64Jpeg !== 'string' || !base64Jpeg) return false
+    if (this.duplex) return this.duplex.sendVideoFrame(base64Jpeg)
+    if (this.fish) return false
+    if (base64Jpeg.length > 65536) return false
+    this.send('voice_input', { id: this.id, kind: 'video', value: base64Jpeg }).catch(() => {})
+    return true
+  }
   async toggleMute() {
     if (!this.open || !this.ready) return
     if (this.changingMute) return

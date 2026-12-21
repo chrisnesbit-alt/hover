@@ -64,6 +64,57 @@ pub(crate) fn stop_request(goal: &str) -> bool {
     )
 }
 
+/// Deterministic local route for saving or exporting Hover's own chat/voice
+/// transcript to Downloads as a plain-text file (checked before visual
+/// desktop planning).
+pub(crate) fn save_transcript_request(goal: &str) -> bool {
+    static VERB: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:save|export|write|dump|download)\b").unwrap()
+    });
+    static EXPLICIT_TRANSCRIPT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"(?i)\b(?:transcript|chat\s+history|chat\s+log|conversation\s+history|conversation\s+log|voice\s+history|voice\s+transcript)\b",
+            )
+            .unwrap()
+        });
+    static OUR_CHAT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:this|our|the|my|current|hover'?s?)\s+(?:chat|conversation|voice\s+chat|dialogue|discussion)\b",
+        )
+        .unwrap()
+    });
+    static OTHER_APP_OR_DEST: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r"(?i)\b(?:slack|discord|whatsapp|imessage|messages|telegram|teams|zoom|",
+                r"chatgpt|claude|grok|safari|chrome|firefox|browser|gmail|notion|notes|",
+                r"desktop|documents|google\s+drive|dropbox|icloud|clipboard|spreadsheet|csv|pdf|workflow)\b",
+                r"|\bto\s+(?:my\s+|the\s+)?(?:email|mail)\b"
+            ))
+            .unwrap()
+        });
+    static DEST_OR_FMT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:downloads?|txt|text\s+file|\.txt)\b").unwrap()
+    });
+
+    let text = crate::utterance::lead(goal).trim();
+    if text.is_empty() || text.len() > 240 {
+        return false;
+    }
+    if OTHER_APP_OR_DEST.is_match(text) || !VERB.is_match(text) {
+        return false;
+    }
+    if EXPLICIT_TRANSCRIPT.is_match(text) {
+        return true;
+    }
+    OUR_CHAT.is_match(text) && DEST_OR_FMT.is_match(text)
+}
+
+const TASK_CLOSE_WAIT: Duration = Duration::from_millis(1500);
+const TASK_CLOSE_POLL: Duration = Duration::from_millis(50);
+const STALE_TICKET_GRACE: Duration = Duration::from_millis(100);
+
 /// Local memory commands. `Some((true, text))` saves, `Some((false, query))`
 /// recalls. Case and lead-ins do not matter. "Remember how you did that" is a
 /// workflow command and is handled before this.
@@ -1571,6 +1622,60 @@ impl Runtime {
         let mut active = self.active.lock().unwrap();
         if *active == Some(t) {
             active.take();
+            drop(active);
+            self.changed.notify_waiters();
+        }
+    }
+    async fn acquire_run_slot(&self, id: &str, hands_off: bool) -> Result<(u64, Mode, Prefs)> {
+        let started = Instant::now();
+        let mut stale_since: Option<Instant> = None;
+        loop {
+            {
+                let mode = self.mode.lock().unwrap();
+                let mut recent = self.recent.lock().unwrap();
+                ensure!(!recent.iter().any(|r| r == id), "Duplicate request");
+                let mut active = self.active.lock().unwrap();
+                if let Some(prev) = *active {
+                    if !self.lock.belongs(prev) {
+                        let since = *stale_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= STALE_TICKET_GRACE {
+                            active.take();
+                            stale_since = None;
+                        }
+                    } else {
+                        stale_since = None;
+                    }
+                } else {
+                    stale_since = None;
+                }
+                if active.is_none() {
+                    if let Some(t) = self.lock.begin() {
+                        if hands_off {
+                            self.lock.hands_off(t);
+                        }
+                        recent.push_back(id.to_owned());
+                        if recent.len() > 256 {
+                            recent.pop_front();
+                        }
+                        *active = Some(t);
+                        return Ok((t, *mode, self.preferences()));
+                    }
+                }
+            }
+            if started.elapsed() >= TASK_CLOSE_WAIT {
+                let has_active = self.active.lock().unwrap().is_some();
+                if has_active {
+                    bail!("The previous task is still closing");
+                }
+                bail!("Finish or stop your current task first");
+            }
+            let changed = self.changed.notified();
+            let lock_changed = self.lock.notified();
+            tokio::select! {
+                _ = changed => {}
+                _ = lock_changed => {}
+                _ = tokio::time::sleep(TASK_CLOSE_POLL) => {}
+            }
         }
     }
     pub async fn observe(&self, pixels: bool) -> Result<Frame> {
@@ -1852,6 +1957,8 @@ impl Runtime {
         // classifier what the request is. A confident answer is restated in
         // the spelling a local procedure accepts and handled exactly as if
         // the user had typed that. Nothing new can be done this way.
+        let save_transcript_said =
+            direct.is_none() && origin != Origin::Mcp && save_transcript_request(said);
         let first_look = preview::preview(
             said,
             preview::Context {
@@ -1865,7 +1972,11 @@ impl Runtime {
         // guess can suppress the initial view or rewrite the task.
         let lane_bound =
             first_look.route.starts_with("lane.") && !first_look.route.starts_with("lane.desktop.");
-        let understood = if direct.is_none() && origin != Origin::Mcp && lane_bound {
+        let understood = if direct.is_none()
+            && origin != Origin::Mcp
+            && !save_transcript_said
+            && lane_bound
+        {
             let (keys, prefs) = (self.secrets(), self.preferences());
             let session = Session {
                 http: &self.http,
@@ -1921,8 +2032,11 @@ impl Runtime {
             !k.redactor.secret(said),
             "Remove sensitive values from the task"
         );
-        let selected_workflow = if let Some(workflow::Command::Use { name, .. }) = &workflow_command
-        {
+        let save_transcript = save_transcript_said
+            || (direct.is_none() && origin != Origin::Mcp && save_transcript_request(goal));
+        let selected_workflow = if save_transcript {
+            None
+        } else if let Some(workflow::Command::Use { name, .. }) = &workflow_command {
             Some(
                 self.store
                     .workflow_named(name)?
@@ -1939,17 +2053,21 @@ impl Runtime {
         } else {
             None
         };
-        let thread_prompt = if direct.is_none() {
+        let thread_prompt = if direct.is_none() && !save_transcript {
             codex_thread::prompt(goal)
         } else {
             None
         };
         // A prompt the user hands to Grok by name is sent as written. The
         // post-ranking research job runs only when ranking is what was asked.
-        let delegated = (thread_prompt.is_none() && direct.is_none() && origin != Origin::Mcp)
+        let delegated = (thread_prompt.is_none()
+            && !save_transcript
+            && direct.is_none()
+            && origin != Origin::Mcp)
             .then(|| discovery::grok_prompt(goal, origin == Origin::Voice))
             .flatten();
         let x_search = thread_prompt.is_none()
+            && !save_transcript
             && direct.is_none()
             && origin != Origin::Mcp
             && discovery::x_task(goal)
@@ -1971,8 +2089,10 @@ impl Runtime {
         } else {
             None
         };
-        let ordinary_post_request =
-            direct.is_none() && thread_prompt.is_none() && origin != Origin::Mcp;
+        let ordinary_post_request = direct.is_none()
+            && !save_transcript
+            && thread_prompt.is_none()
+            && origin != Origin::Mcp;
         let initial_post_request = ordinary_post_request
             .then(|| post_tabs::requested(goal))
             .flatten();
@@ -1986,36 +2106,21 @@ impl Runtime {
             picked
         };
         let post_tabs = initial_post_request.or(resumed_post_request);
-        let close_tabs = (chat.is_some() && direct.is_none() && thread_prompt.is_none())
-            .then(|| post_tabs::close_request(goal))
-            .flatten();
+        let close_tabs =
+            (chat.is_some() && !save_transcript && direct.is_none() && thread_prompt.is_none())
+                .then(|| post_tabs::close_request(goal))
+                .flatten();
         let unresolved_close = chat.is_some()
+            && !save_transcript
             && direct.is_none()
             && thread_prompt.is_none()
             && close_tabs.is_none()
             && post_tabs::unresolved_tab_follow_up(goal);
-        let (ticket, mode, p) = {
-            let mode = self.mode.lock().unwrap();
-            let mut recent = self.recent.lock().unwrap();
-            ensure!(!recent.contains(&id), "Duplicate request");
-            let mut active = self.active.lock().unwrap();
-            ensure!(active.is_none(), "The previous task is still closing");
-            let t = self
-                .lock
-                .begin()
-                .context("Finish or stop your current task first")?;
-            // These routes use the browser's open commands. Mouse motion
-            // cannot interfere with their input, and each launch checks focus.
-            if resume_grok || post_tabs.is_some() {
-                self.lock.hands_off(t);
-            }
-            recent.push_back(id.clone());
-            if recent.len() > 256 {
-                recent.pop_front();
-            }
-            *active = Some(t);
-            (t, *mode, self.preferences())
-        };
+        // These routes use the browser's open commands (or pure local export).
+        // Mouse motion cannot interfere with their input, and each launch checks focus.
+        let (ticket, mode, p) = self
+            .acquire_run_slot(&id, resume_grok || post_tabs.is_some() || save_transcript)
+            .await?;
         if origin != Origin::Mcp
             && !workflow_control
             && post_tabs.is_none()
@@ -2071,6 +2176,7 @@ impl Runtime {
         let mut navigation = None;
         let mut ordered = None;
         if !workflow_control
+            && !save_transcript
             && direct.is_none()
             && post_tabs.is_none()
             && close_tabs.is_none()
@@ -2115,17 +2221,18 @@ impl Runtime {
             }
         }
         if origin == Origin::Local {
-            let desktop = x_search
-                || grok_prompt.is_some()
-                || post_tabs.is_some()
-                || close_tabs.is_some()
-                || navigation.is_some()
-                || ordered.is_some()
-                || direct_gesture(goal)
-                || named_button(goal).is_some()
-                || looks_like_desktop_nav(goal)
-                || displays::read_target(goal).is_some()
-                || screen_question(goal);
+            let desktop = !save_transcript
+                && (x_search
+                    || grok_prompt.is_some()
+                    || post_tabs.is_some()
+                    || close_tabs.is_some()
+                    || navigation.is_some()
+                    || ordered.is_some()
+                    || direct_gesture(goal)
+                    || named_button(goal).is_some()
+                    || looks_like_desktop_nav(goal)
+                    || displays::read_target(goal).is_some()
+                    || screen_question(goal));
             self.event(
                 "request",
                 json!({"req_id":job.id,"goal":k.redactor.display(goal),"desktop":desktop,"widget":widget}),
@@ -2156,6 +2263,9 @@ impl Runtime {
                     Some(workflow::Command::Save(name)) => return self.save_chat_workflow(chat, None, name, &k.redactor),
                     Some(workflow::Command::List) => return self.list_saved_workflows(),
                     _ => {}
+                }
+                if save_transcript {
+                    return self.export_transcript_to_downloads(chat, &k.redactor);
                 }
                 if let Some(saved) = &selected_workflow {
                     job.log("workflow", &format!("Using saved workflow: {}", saved.name), "", None, None, None)?;
@@ -2375,6 +2485,147 @@ impl Runtime {
         };
         Ok(json!({"answer":answer,"workflows":names}))
     }
+    pub fn export_transcript_to_dir(&self, dir: &std::path::Path) -> Result<Value> {
+        let k = self.secrets();
+        self.export_transcript_to_dir_in_chat(dir, None, &k.redactor)
+    }
+
+    pub(crate) fn export_transcript_to_dir_in_chat(
+        &self,
+        dir: &std::path::Path,
+        chat: Option<&Mutex<Chat>>,
+        redactor: &guard::Redactor,
+    ) -> Result<Value> {
+        let mut lines: Vec<String> = Vec::new();
+        let now =
+            time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        let exported_iso = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| "unknown".into());
+
+        let history = self.store.voice_history(500).unwrap_or_default();
+        for row in &history {
+            let role = row["role"].as_str().unwrap_or("");
+            let kind = row["kind"].as_str().unwrap_or("");
+            if role == "diag" || kind == "tool_started" {
+                continue;
+            }
+            let raw_text = row["text"].as_str().unwrap_or("").trim();
+            if raw_text.is_empty() {
+                continue;
+            }
+            let speaker = match role {
+                "user" => "User".to_owned(),
+                "assistant" | "model" | "hover" => "Hover".to_owned(),
+                "tool" => match row["meta"]["name"].as_str().map(str::trim) {
+                    Some(name) if !name.is_empty() => format!("Tool ({name})"),
+                    _ => "Tool".to_owned(),
+                },
+                other if !other.is_empty() => other.to_owned(),
+                _ => "System".to_owned(),
+            };
+            let at = row["at"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&exported_iso);
+            let clean_text = redactor.display(raw_text);
+            let clean_speaker = redactor.display(&speaker);
+            lines.push(format!("[{at}] {clean_speaker}: {clean_text}"));
+        }
+
+        if lines.is_empty() {
+            let turns: Vec<Value> = chat
+                .or(Some(&self.chat))
+                .map(|c| c.lock().unwrap().turns.iter().cloned().collect())
+                .unwrap_or_default();
+            for turn in turns {
+                if let Some(req) = turn["request"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    lines.push(format!("[{exported_iso}] User: {}", redactor.display(req)));
+                }
+                if let Some(rep) = turn["reply"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    lines.push(format!("[{exported_iso}] Hover: {}", redactor.display(rep)));
+                }
+            }
+        }
+
+        let entry_count = lines.len();
+        let stamp_fmt = time::macros::format_description!(
+            "[year]-[month]-[day]-[hour][minute][second]"
+        );
+        let stamp = now
+            .format(&stamp_fmt)
+            .unwrap_or_else(|_| "0000-00-00-000000".into());
+
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("Could not create {}", dir.display()))?;
+
+        let mut filename = format!("Hover-Transcript-{stamp}.txt");
+        let mut dest = dir.join(&filename);
+        if dest.exists() {
+            for n in 2..=99 {
+                let candidate = format!("Hover-Transcript-{stamp}-{n}.txt");
+                let candidate_path = dir.join(&candidate);
+                if !candidate_path.exists() {
+                    filename = candidate;
+                    dest = candidate_path;
+                    break;
+                }
+            }
+        }
+        ensure!(
+            !filename.contains(['/', '\\'])
+                && !filename.contains("..")
+                && dest.parent() == Some(dir),
+            "Invalid transcript export path"
+        );
+
+        let mut content = format!(
+            "Hover Conversation Transcript\nExported: {exported_iso}\nEntries: {entry_count}\n\n"
+        );
+        if lines.is_empty() {
+            content.push_str("(No conversation entries recorded yet.)\n");
+        } else {
+            content.push_str(&lines.join("\n"));
+            content.push('\n');
+        }
+
+        std::fs::write(&dest, content.as_bytes())
+            .with_context(|| format!("Could not write {}", dest.display()))?;
+
+        let message = format!(
+            "Saved conversation transcript to Downloads/{filename} ({entry_count} entries)."
+        );
+        Ok(json!({
+            "saved": true,
+            "verified": true,
+            "path": dest.to_string_lossy(),
+            "filename": filename,
+            "entries": entry_count,
+            "answer": message,
+            "message": message,
+        }))
+    }
+
+    fn export_transcript_to_downloads(
+        &self,
+        chat: Option<&Mutex<Chat>>,
+        redactor: &guard::Redactor,
+    ) -> Result<Value> {
+        let dir = dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+            .context("Could not locate Downloads folder")?;
+        self.export_transcript_to_dir_in_chat(&dir, chat, redactor)
+    }
+
     async fn cancelled(&self, t: u64) {
         while self.lock.belongs(t) {
             let lock_wait = self.lock.notified();
@@ -3719,6 +3970,183 @@ mod asset_tests {
             json!({"image":true,"loaded":false,"message":"Image ready"})
         );
         assert!(voice_asset(&mut result).is_none());
+    }
+
+    #[test]
+    fn save_transcript_request_matches_hover_exports_and_rejects_unrelated_requests() {
+        for yes in [
+            "save this chat history to my downloads as a txt file",
+            "save transcript to downloads",
+            "export this conversation as a text file",
+            "save our chat to downloads",
+            "Please export the voice transcript to my Downloads folder",
+            "download this chat transcript",
+            "save our conversation history",
+        ] {
+            assert!(save_transcript_request(yes), "expected match for: {yes}");
+        }
+        for no in [
+            "save this file to downloads",
+            "save this workflow",
+            "save our chat as a workflow",
+            "save the Safari page to downloads",
+            "save Slack chat history to downloads",
+            "export WhatsApp chat as txt",
+            "save our chat to desktop",
+            "save this conversation to Notes",
+            "open my downloads folder",
+            "what did we talk about in this chat?",
+            "export the spreadsheet as a csv",
+        ] {
+            assert!(!save_transcript_request(no), "unexpected match for: {no}");
+        }
+    }
+
+    struct StubDriver;
+    impl DesktopDriver for StubDriver {
+        fn permissions(&self) -> Permissions {
+            Permissions::default()
+        }
+        fn permissions_page(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn observe(&self, _: bool) -> Result<Frame> {
+            bail!("unused")
+        }
+        fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+            Ok(())
+        }
+        fn dispatch(&self, _: &WindowInfo, _: &Action, _: &Interlock, _: u64) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_runtime(dir: &std::path::Path, keys: Keys) -> Arc<Runtime> {
+        Arc::new(
+            Runtime::new(
+                dir.to_path_buf(),
+                Arc::new(StubDriver),
+                keys,
+                Prefs {
+                    embedding: false,
+                    ..Prefs::default()
+                },
+                Arc::new(Network),
+                Arc::new(|_, _| {}),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn export_transcript_to_dir_writes_redacted_voice_history_and_falls_back_to_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let mut keys = Keys::default();
+        keys.redactor = guard::Redactor::new(vec!["top-secret-token-777".into()]);
+        let rt = test_runtime(dir.path(), keys);
+
+        // 1. Falls back to chat turns when voice_history is empty.
+        let chat = Mutex::new(Chat::default());
+        chat.lock().unwrap().remember(
+            "reply",
+            "Hi from bob@example.com",
+            "Hello with top-secret-token-777",
+        );
+        let fallback = rt
+            .export_transcript_to_dir_in_chat(out_dir.path(), Some(&chat), &rt.secrets().redactor)
+            .unwrap();
+        assert_eq!(fallback["saved"], true);
+        assert_eq!(fallback["verified"], true);
+        assert_eq!(fallback["entries"], 2);
+        let fallback_file = std::path::PathBuf::from(fallback["path"].as_str().unwrap());
+        assert!(fallback_file.starts_with(out_dir.path()));
+        let fallback_text = std::fs::read_to_string(&fallback_file).unwrap();
+        assert!(fallback_text.contains("User: Hi from [address]"));
+        assert!(fallback_text.contains("Hover: Hello with [private]"));
+        assert!(!fallback_text.contains("bob@example.com"));
+        assert!(!fallback_text.contains("top-secret-token-777"));
+
+        // 2. Uses voice_history when present and filters diag/tool_started noise.
+        rt.store.log_voice(
+            &rt.secrets().redactor,
+            "s-1",
+            "user",
+            "transcript",
+            "Can you save this? Contact alice@example.com",
+            json!({}),
+        );
+        rt.store.log_voice(
+            &rt.secrets().redactor,
+            "s-1",
+            "tool",
+            "tool_started",
+            "point_on_screen",
+            json!({"name": "point_on_screen"}),
+        );
+        rt.store.log_voice(
+            &rt.secrets().redactor,
+            "s-1",
+            "assistant",
+            "transcript",
+            "Done, redacted top-secret-token-777 cleanly.",
+            json!({}),
+        );
+        let exported = rt
+            .export_transcript_to_dir_in_chat(out_dir.path(), Some(&chat), &rt.secrets().redactor)
+            .unwrap();
+        assert_eq!(exported["saved"], true);
+        assert_eq!(exported["entries"], 2);
+        let filename = exported["filename"].as_str().unwrap();
+        assert!(filename.starts_with("Hover-Transcript-"));
+        assert!(filename.ends_with(".txt"));
+        assert!(exported["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Saved conversation transcript to Downloads/{filename} (2 entries).")));
+        let text = std::fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
+        assert!(text.contains("User: Can you save this? Contact [address]"));
+        assert!(text.contains("Hover: Done, redacted [private] cleanly."));
+        assert!(!text.contains("alice@example.com"));
+        assert!(!text.contains("top-secret-token-777"));
+    }
+
+    #[tokio::test]
+    async fn acquire_run_slot_waits_for_closing_task_and_reaps_cancelled_stale_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = test_runtime(dir.path(), Keys::default());
+
+        // 1. Previous live task finishes after ~120ms -> acquire_run_slot waits and succeeds!
+        let prev = rt.lock.begin().unwrap();
+        *rt.active.lock().unwrap() = Some(prev);
+        let rt_clone = rt.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            rt_clone.lock.finish(prev);
+            rt_clone.dismiss(prev);
+        });
+        let (next_ticket, _, _) = rt.acquire_run_slot("req-wait-ok", false).await.unwrap();
+        assert_ne!(next_ticket, prev);
+        rt.lock.finish(next_ticket);
+        rt.dismiss(next_ticket);
+
+        // 2. Previous task was cancelled via stop_task() while `active` still holds its stale ticket
+        //    -> acquire_run_slot reaps it promptly instead of throwing "The previous task is still closing".
+        let stale = rt.lock.begin().unwrap();
+        *rt.active.lock().unwrap() = Some(stale);
+        rt.stop_task();
+        let (reaped_ticket, _, _) = rt.acquire_run_slot("req-reap-ok", false).await.unwrap();
+        assert_ne!(reaped_ticket, stale);
+        rt.lock.finish(reaped_ticket);
+        rt.dismiss(reaped_ticket);
+
+        // 3. A genuinely live task that does not finish within TASK_CLOSE_WAIT still errors cleanly.
+        let stuck = rt.lock.begin().unwrap();
+        *rt.active.lock().unwrap() = Some(stuck);
+        let err = rt.acquire_run_slot("req-still-busy", false).await.unwrap_err();
+        assert_eq!(err.to_string(), "The previous task is still closing");
+        rt.lock.finish(stuck);
+        rt.dismiss(stuck);
     }
 }
 

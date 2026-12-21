@@ -5027,3 +5027,1410 @@ body.live #session[data-view='voice'] .talk .mic:hover:not(:disabled) {
 .choice-option[aria-selected='true']:hover:not([aria-disabled='true']) {
   background: color-mix(in oklab, var(--theme-accent) 18%, var(--theme-background));
 }
+
+/* ==========================================================================
+   Skydive Companion: Live Vision Controls, PiP Preview & Full-Screen Overlay
+   ========================================================================== */
+
+.vision-cam[aria-pressed='true'],
+.vision-screen[aria-pressed='true'] {
+  color: var(--accent);
+  background: color-mix(in oklab, var(--theme-accent) 16%, var(--theme-background));
+  border-color: color-mix(in oklab, var(--theme-accent) 46%, transparent);
+  position: relative;
+}
+.vision-cam[aria-pressed='true']::after,
+.vision-screen[aria-pressed='true']::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--theme-red);
+  box-shadow: 0 0 0 1.5px var(--theme-background);
+}
+.vision-screen.shielded,
+.vision-screen.shielded[aria-pressed='true'] {
+  color: var(--red);
+  background: color-mix(in oklab, var(--theme-orange) 14%, var(--theme-background));
+  border-color: color-mix(in oklab, var(--theme-orange) 46%, transparent);
+}
+.vision-screen.shielded::after {
+  background: var(--theme-orange);
+}
+
+/* Console voice orb companion controls */
+.voice-switch .vision-cam,
+.voice-switch .vision-screen {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  border-radius: 50%;
+  width: 39px;
+  height: 39px;
+  background: var(--theme-background);
+  border: 1px solid color-mix(in oklab, color-mix(in oklab, var(--theme-accent) 53%, color-mix(in oklab, var(--theme-foreground) 85%, var(--theme-background))) 15.7%, transparent);
+  color: var(--ink);
+}
+.voice-switch .vision-cam {
+  right: calc(100% + 22px);
+}
+.voice-switch .vision-screen {
+  right: calc(100% + 69px);
+}
+.voice-switch .vision-cam:hover,
+.voice-switch .vision-screen:hover {
+  background: color-mix(in oklab, var(--theme-accent) 9%, var(--theme-background));
+}
+.voice-switch .vision-cam[aria-pressed='true'],
+.voice-switch .vision-screen[aria-pressed='true'] {
+  color: var(--accent);
+  background: color-mix(in oklab, var(--theme-accent) 14%, var(--theme-background));
+  border-color: color-mix(in oklab, var(--theme-accent) 48%, transparent);
+}
+.voice-switch .vision-screen.shielded[aria-pressed='true'] {
+  color: var(--red);
+  background: color-mix(in oklab, var(--theme-orange) 14%, var(--theme-background));
+  border-color: color-mix(in oklab, var(--theme-orange) 48%, transparent);
+}
+
+/* Console live vision badge */
+.console-vision-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 540;
+  color: var(--ink);
+  background: color-mix(in oklab, var(--theme-background) 88%, var(--theme-accent) 12%);
+  border: 1px solid color-mix(in oklab, var(--theme-accent) 32%, transparent);
+  box-shadow: 0 2px 10px color-mix(in oklab, var(--theme-shadow) 8%, transparent);
+  position: absolute;
+  top: calc(100% + 52px);
+  white-space: nowrap;
+}
+#session[data-view='voice'] .console-vision-pill {
+  position: static;
+  margin-top: 2px;
+}
+.console-vision-pill.shielded {
+  color: var(--red);
+  border-color: color-mix(in oklab, var(--theme-orange) 42%, transparent);
+  background: color-mix(in oklab, var(--theme-background) 88%, var(--theme-orange) 12%);
+}
+.console-vision-pill .console-vision-icon .ico {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+.console-vision-pill .vision-pip-off {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: var(--muted);
+}
+.console-vision-pill .vision-pip-off:hover {
+  color: var(--ink);
+  background: color-mix(in oklab, var(--theme-foreground) 10%, transparent);
+}
+.console-vision-pill .vision-pip-off .ico {
+  width: 11px;
+  height: 11px;
+}
+
+/* Compact widget pill vision buttons */
+.compact .vision-cam,
+.compact .vision-screen {
+  display: none;
+}
+body.live[data-status='idle'] .compact .widget-strip .vision-cam:not([hidden]),
+body.live[data-status='idle'] .compact .widget-strip .vision-screen:not([hidden]) {
+  display: inline-flex;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+}
+body.live[data-status='idle'] .compact .widget-strip .vision-cam .ico,
+body.live[data-status='idle'] .compact .widget-strip .vision-screen .ico {
+  width: 14px;
+  height: 14px;
+}
+
+/* Widget Live Vision PiP preview card */
+.vision-pip {
+  position: relative;
+  margin: 4px 10px 0;
+  border-radius: 13px;
+  overflow: hidden;
+  border: 1px solid color-mix(in oklab, var(--theme-accent) 28%, transparent);
+  background: color-mix(in oklab, var(--theme-shadow) 88%, var(--theme-background));
+  color: var(--ink);
+  flex: none;
+  box-shadow: 0 6px 20px color-mix(in oklab, var(--theme-shadow) 22%, transparent);
+}
+.instrument.resting .vision-pip,
+.instrument.pebble .vision-pip,
+.instrument.bar .vision-pip {
+  display: none;
+}
+.instrument.compact.has-vision .task-mark {
+  width: 34px;
+  height: 34px;
+  left: calc(50% - 17px);
+}
+.instrument.compact.has-vision .iris {
+  width: 32px;
+  height: 32px;
+}
+.instrument.compact .vision-pip {
+  width: min(248px, calc(100% - 4px));
+  margin: 38px auto 6px;
+  border-radius: 14px;
+  box-shadow: 0 8px 24px color-mix(in oklab, var(--theme-shadow) 28%, transparent);
+}
+.instrument.compact .vision-stage {
+  height: 114px;
+}
+.instrument.compact .vision-pip-bar {
+  height: 26px;
+  padding: 4px 8px 4px 10px;
+}
+.instrument.compact .vision-pip.dual .vision-cam-video {
+  width: 68px;
+  height: 40px;
+  right: 7px;
+  bottom: 7px;
+}
+
+/* Console live video preview card (Session + Voice Room) */
+.console-vision-preview {
+  display: flex;
+  flex-direction: column;
+  width: min(320px, 100%);
+  margin: 0 0 18px;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid color-mix(in oklab, var(--theme-accent) 30%, transparent);
+  background: var(--panel);
+  box-shadow: 0 10px 28px color-mix(in oklab, var(--theme-shadow) 12%, transparent);
+  color: var(--ink);
+}
+.console-vision-preview.shielded {
+  border-color: color-mix(in oklab, var(--theme-orange) 52%, transparent);
+}
+.console-vision-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  min-height: 124px;
+  background: radial-gradient(
+    ellipse at 50% 25%,
+    color-mix(in oklab, var(--theme-accent) 22%, color-mix(in oklab, var(--theme-shadow) 86%, var(--theme-background))) 0%,
+    color-mix(in oklab, var(--theme-shadow) 92%, var(--theme-background)) 100%
+  );
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.console-vision-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  background: color-mix(in oklab, var(--theme-shadow) 95%, var(--theme-background));
+}
+.console-vision-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 14px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+.console-vision-placeholder .ico {
+  width: 24px;
+  height: 24px;
+  color: var(--accent);
+}
+.console-vision-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px 7px 12px;
+  background: var(--panel-hi);
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 540;
+}
+.console-vision-bar .console-vision-icon .ico {
+  width: 15px;
+  height: 15px;
+  display: block;
+  color: var(--accent);
+}
+.console-vision-preview.shielded .console-vision-bar .console-vision-icon .ico {
+  color: var(--red);
+}
+.console-vision-preview-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.console-vision-preview.shielded .console-vision-preview-label {
+  color: var(--red);
+}
+.console-vision-stop {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+.console-vision-stop .ico {
+  width: 12px;
+  height: 12px;
+}
+#session[data-view='voice']:has(#console-vision-preview:not([hidden])) {
+  grid-template-areas: 'meters tools' 'vision tools' 'transcript tools';
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+#session[data-view='voice']:has(#console-vision-preview:not([hidden])) .voice-channel canvas {
+  height: clamp(68px, 10vh, 132px);
+}
+#session[data-view='voice'] .console-vision-preview {
+  grid-area: vision;
+  width: 100%;
+  margin: 0;
+  flex-direction: row;
+  align-items: stretch;
+}
+#session[data-view='voice'] .console-vision-stage {
+  width: clamp(210px, 24vw, 272px);
+  flex: none;
+  min-height: 120px;
+}
+#session[data-view='voice'] .console-vision-bar {
+  flex: 1;
+  min-width: 0;
+  border-top: 0;
+  border-left: 1px solid var(--line);
+  padding: 12px 16px;
+  gap: 10px;
+}
+@media (max-height: 740px) {
+  #session[data-view='voice'] .console-vision-stage {
+    width: 196px;
+    min-height: 110px;
+  }
+}
+@media (max-width: 780px) {
+  #session[data-view='voice']:has(#console-vision-preview:not([hidden])) {
+    grid-template-areas: 'meters' 'vision' 'tools' 'transcript';
+  }
+  #session[data-view='voice'] .console-vision-preview {
+    flex-direction: column;
+  }
+  #session[data-view='voice'] .console-vision-stage {
+    width: 100%;
+  }
+  #session[data-view='voice'] .console-vision-bar {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}
+.instrument.sheet.expanded .vision-pip {
+  order: 1;
+}
+.vision-stage {
+  position: relative;
+  width: 100%;
+  height: 112px;
+  background: radial-gradient(
+    ellipse at 50% 25%,
+    color-mix(in oklab, var(--theme-accent) 22%, color-mix(in oklab, var(--theme-shadow) 86%, var(--theme-background))) 0%,
+    color-mix(in oklab, var(--theme-shadow) 92%, var(--theme-background)) 100%
+  );
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.vision-screen-img,
+.vision-cam-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.vision-screen-img {
+  object-fit: contain;
+  background: color-mix(in oklab, var(--theme-shadow) 95%, var(--theme-background));
+}
+.vision-pip.dual .vision-cam-video {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  width: 72px;
+  height: 44px;
+  border-radius: 7px;
+  border: 1.5px solid color-mix(in oklab, var(--theme-background) 82%, transparent);
+  box-shadow: 0 4px 12px color-mix(in oklab, var(--theme-shadow) 50%, transparent);
+  z-index: 2;
+}
+.vision-shield-layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 10px 14px;
+  text-align: center;
+  background: linear-gradient(
+    155deg,
+    color-mix(in oklab, var(--theme-background) 94%, var(--theme-orange) 6%),
+    color-mix(in oklab, var(--theme-background) 98%, var(--theme-foreground) 2%)
+  );
+  color: var(--ink);
+}
+.vision-shield-layer .ico {
+  width: 24px;
+  height: 24px;
+  color: var(--red);
+}
+.vision-shield-layer strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.vision-shield-layer small {
+  font-size: 11px;
+  color: var(--muted);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vision-shield-chip {
+  position: absolute;
+  top: 7px;
+  left: 8px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 580;
+  background: color-mix(in oklab, var(--theme-background) 86%, transparent);
+  border: 1px solid color-mix(in oklab, var(--theme-orange) 55%, transparent);
+  color: var(--red);
+  backdrop-filter: blur(8px);
+}
+.vision-shield-chip .ico {
+  width: 12px;
+  height: 12px;
+  color: var(--red);
+}
+.vision-pip-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px 5px 10px;
+  background: color-mix(in oklab, var(--theme-background) 92%, var(--theme-foreground) 8%);
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+  font-weight: 530;
+}
+.vision-pip-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.vision-pip.shielded {
+  border-color: color-mix(in oklab, var(--theme-orange) 52%, transparent);
+}
+.vision-pip .vision-pip-off {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  color: var(--muted);
+}
+.vision-pip .vision-pip-off:hover {
+  background: color-mix(in oklab, var(--theme-foreground) 12%, transparent);
+  color: var(--ink);
+}
+.vision-pip .vision-pip-off .ico {
+  width: 12px;
+  height: 12px;
+}
+
+/* Pulsing active-recording dot */
+.vision-live-dot,
+.overlay-vision-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--theme-red);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--theme-red) 24%, transparent);
+  animation: vision-dot-pulse 1.6s ease-in-out infinite;
+}
+.shielded .vision-live-dot,
+.overlay-vision-pill.shielded .overlay-vision-dot {
+  background: var(--theme-orange);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--theme-orange) 26%, transparent);
+}
+@keyframes vision-dot-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.52; transform: scale(0.86); }
+}
+
+/* Voice chooser proactive video switch */
+.chooser-proactive {
+  margin: 4px 0 12px;
+  padding: 2px 12px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in oklab, var(--theme-accent) 4%, var(--theme-background));
+}
+.chooser-proactive .switch-row {
+  border-top: 0;
+  padding-top: 8px;
+}
+
+/* ==========================================================================
+   Skydive Full-Display Overlay (Annotations, Live Vision Edge Pill, Takeover)
+   ========================================================================== */
+
+.skydive-svg {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 4;
+}
+.skydive-labels {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 5;
+}
+.skydive-item {
+  opacity: 1;
+  transition: opacity 0.34s var(--ease);
+  animation: skydive-in 0.28s var(--ease) both;
+  filter: drop-shadow(0 0 10px color-mix(in oklab, var(--theme-accent) 48%, transparent));
+}
+.skydive-item.fading {
+  opacity: 0;
+}
+.skydive-ring-main {
+  fill: color-mix(in oklab, var(--theme-accent) 14%, transparent);
+  stroke: var(--theme-accent);
+  stroke-width: 5;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: skydive-pop 0.34s var(--ease) both;
+}
+.skydive-ring-halo {
+  fill: none;
+  stroke: var(--theme-cyan);
+  stroke-width: 2.6;
+  stroke-dasharray: 8 6;
+  opacity: 0.92;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: skydive-halo 1.9s ease-in-out infinite;
+}
+.skydive-box-fill {
+  fill: color-mix(in oklab, var(--theme-accent) 16%, transparent);
+}
+.skydive-box-stroke {
+  fill: none;
+  stroke: var(--theme-accent);
+  stroke-width: 4.5;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: skydive-pop 0.34s var(--ease) both;
+}
+.skydive-arrow-shaft,
+.skydive-arrow-head {
+  fill: none;
+  stroke: var(--theme-accent);
+  stroke-width: 5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.skydive-dot-core {
+  fill: var(--theme-cyan);
+  stroke: var(--theme-background);
+  stroke-width: 2.2;
+}
+.skydive-dot-pulse {
+  fill: color-mix(in oklab, var(--theme-cyan) 28%, transparent);
+  stroke: var(--theme-cyan);
+  stroke-width: 2.4;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: skydive-halo 1.5s ease-out infinite;
+}
+.skydive-pill {
+  position: fixed;
+  transform: translate(-50%, -50%);
+  max-width: 360px;
+  padding: 9px 16px;
+  border-radius: 999px;
+  font: 650 15px/1.25 -apple-system, BlinkMacSystemFont, Geist, sans-serif;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  background: color-mix(in oklab, var(--theme-background) 96%, transparent);
+  border: 2px solid var(--theme-accent);
+  box-shadow:
+    0 10px 30px color-mix(in oklab, var(--theme-shadow) 38%, transparent),
+    0 0 0 3px color-mix(in oklab, var(--theme-accent) 24%, transparent),
+    inset 0 1px color-mix(in oklab, var(--theme-background) 75%, transparent);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: opacity 0.34s var(--ease), transform 0.34s var(--ease);
+  animation: skydive-pill-in 0.28s var(--ease) both;
+}
+.skydive-pill.pinned {
+  border-color: var(--theme-cyan);
+  box-shadow:
+    0 12px 34px color-mix(in oklab, var(--theme-shadow) 42%, transparent),
+    0 0 0 3px color-mix(in oklab, var(--theme-cyan) 30%, transparent),
+    inset 0 1px color-mix(in oklab, var(--theme-background) 80%, transparent);
+}
+.skydive-pill.fading {
+  opacity: 0;
+  transform: translate(-50%, calc(-50% - 4px));
+}
+
+.overlay-vision-pill {
+  position: fixed;
+  top: 14px;
+  right: 18px;
+  z-index: 8;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font: 560 12px/1.2 -apple-system, BlinkMacSystemFont, Geist, sans-serif;
+  color: var(--ink);
+  background: color-mix(in oklab, var(--theme-background) 88%, transparent);
+  border: 1px solid color-mix(in oklab, var(--theme-accent) 34%, transparent);
+  box-shadow:
+    0 4px 18px color-mix(in oklab, var(--theme-shadow) 18%, transparent),
+    inset 0 1px color-mix(in oklab, var(--theme-background) 55%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  pointer-events: none;
+}
+.overlay-vision-pill .overlay-vision-icon .ico {
+  width: 14px;
+  height: 14px;
+  display: block;
+  color: var(--accent);
+}
+.overlay-vision-pill.shielded {
+  border-color: color-mix(in oklab, var(--theme-orange) 52%, transparent);
+  color: var(--red);
+}
+.overlay-vision-pill.shielded .overlay-vision-icon .ico {
+  color: var(--red);
+}
+
+.overlay-takeover {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-radius: 999px;
+  font: 580 13.5px/1.25 -apple-system, BlinkMacSystemFont, Geist, sans-serif;
+  color: var(--ink);
+  background: color-mix(in oklab, var(--theme-background) 94%, transparent);
+  border: 1px solid color-mix(in oklab, var(--theme-green) 48%, transparent);
+  box-shadow:
+    0 10px 30px color-mix(in oklab, var(--theme-shadow) 24%, transparent),
+    inset 0 1px color-mix(in oklab, var(--theme-background) 65%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  pointer-events: none;
+  transition: opacity 0.3s var(--ease), transform 0.3s var(--ease);
+  animation: skydive-toast-in 0.22s var(--ease) both;
+}
+.overlay-takeover .ico {
+  width: 16px;
+  height: 16px;
+  color: var(--success);
+}
+.overlay-takeover.fading {
+  opacity: 0;
+  transform: translate(-50%, -6px);
+}
+
+@keyframes skydive-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes skydive-pop {
+  0% { opacity: 0; transform: scale(0.84); }
+  65% { opacity: 1; transform: scale(1.04); }
+  100% { opacity: 1; transform: scale(1); }
+}
+@keyframes skydive-halo {
+  0%, 100% { transform: scale(0.95); opacity: 0.92; }
+  50% { transform: scale(1.1); opacity: 0.34; }
+}
+@keyframes skydive-pill-in {
+  from { opacity: 0; transform: translate(-50%, calc(-50% + 6px)) scale(0.94); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+@keyframes skydive-toast-in {
+  from { opacity: 0; transform: translate(-50%, -8px) scale(0.96); }
+  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .vision-live-dot,
+  .overlay-vision-dot,
+  .skydive-item,
+  .skydive-ring-main,
+  .skydive-ring-halo,
+  .skydive-box-stroke,
+  .skydive-dot-pulse,
+  .skydive-pill,
+  .overlay-takeover,
+  .pw-live-dot,
+  .pw-progress-fill,
+  .pw-complete-badge,
+  .pw-step-tab.just-granted .pw-step-dot {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* ==========================================================================
+   Guided macOS Permissions Walkthrough (Onboarding, Settings & Console Modal)
+   ========================================================================== */
+
+.intro-wizard-btn {
+  gap: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+.intro-wizard-btn .ico {
+  width: 14px;
+  height: 14px;
+}
+.intro-perm-count {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 560;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--theme-accent) 12%, transparent);
+  color: var(--accent);
+}
+.intro-perm-count[data-complete='true'] {
+  background: color-mix(in oklab, var(--theme-green) 16%, transparent);
+  color: var(--success);
+}
+
+/* Settings -> Connections -> Desktop access Guided Setup Card */
+.perm-guided-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 14px 0 12px;
+  padding: 15px 16px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in oklab, var(--theme-accent) 22%, transparent);
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklab, var(--theme-accent) 7%, var(--theme-background)),
+    color-mix(in oklab, var(--theme-foreground) 2%, var(--theme-background))
+  );
+}
+.perm-guided-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  background: color-mix(in oklab, var(--theme-accent) 13%, transparent);
+  border: 1px solid color-mix(in oklab, var(--theme-accent) 20%, transparent);
+  color: var(--accent);
+}
+.perm-guided-icon .ico {
+  width: 20px;
+  height: 20px;
+}
+.perm-guided-copy {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+.perm-guided-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.perm-guided-copy strong {
+  font-size: 13.5px;
+  color: var(--ink);
+}
+.perm-guided-copy small {
+  color: var(--muted);
+  line-height: 1.45;
+}
+.perm-guided-btn {
+  flex: none;
+  padding: 9px 14px;
+  font-size: 12.5px;
+}
+.perm-summary-pill,
+.pw-progress-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 560;
+  color: var(--accent);
+  background: color-mix(in oklab, var(--theme-accent) 11%, transparent);
+  border: 1px solid color-mix(in oklab, var(--theme-accent) 22%, transparent);
+}
+.perm-summary-pill[data-complete='true'],
+.pw-progress-pill[data-complete='true'] {
+  color: var(--success);
+  background: color-mix(in oklab, var(--theme-green) 14%, transparent);
+  border-color: color-mix(in oklab, var(--theme-green) 28%, transparent);
+}
+
+/* Live status text inside Connections -> Desktop access rows */
+.perm-row-status[data-status='granted'] {
+  color: var(--success);
+  font-weight: 520;
+}
+.perm-row-status[data-status='reconnecting'] {
+  color: var(--accent);
+  font-weight: 520;
+}
+.perm-row-status[data-status='missing'] {
+  color: var(--muted);
+}
+
+/* Modal Dialog: #permissions-wizard */
+#permissions-wizard.perm-wizard {
+  width: min(620px, calc(100vw - 36px));
+  max-height: min(720px, calc(100vh - 36px));
+  padding: 0;
+  border-radius: 22px;
+  overflow: hidden;
+  border: 1px solid var(--line-hi);
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow:
+    0 30px 90px color-mix(in oklab, var(--theme-shadow) 28%, transparent),
+    0 2px 10px color-mix(in oklab, var(--theme-shadow) 10%, transparent);
+}
+#permissions-wizard.perm-wizard::backdrop {
+  background: color-mix(in oklab, var(--theme-shadow) 54%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.pw-shell {
+  display: flex;
+  flex-direction: column;
+  max-height: min(720px, calc(100vh - 36px));
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklab, var(--theme-accent) 4%, var(--theme-background)),
+    var(--theme-background) 32%
+  );
+}
+.pw-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 22px 24px 14px;
+}
+.pw-heading {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.pw-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--muted);
+}
+.pw-eyebrow > .ico {
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+}
+#permissions-wizard h2 {
+  font: 480 28px/1.15 var(--display);
+  letter-spacing: -0.8px;
+  color: var(--ink);
+}
+.pw-subtitle {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+  max-width: 490px;
+}
+.pw-close {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  color: var(--muted);
+  background: color-mix(in oklab, var(--theme-foreground) 4%, transparent);
+  border: 1px solid var(--line);
+}
+.pw-close:hover {
+  color: var(--ink);
+  background: color-mix(in oklab, var(--theme-foreground) 8%, transparent);
+}
+.pw-close .ico {
+  width: 15px;
+  height: 15px;
+}
+
+/* Progress track + clickable step tabs */
+.pw-progress-wrap {
+  padding: 0 24px 16px;
+  display: grid;
+  gap: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.pw-progress-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--theme-foreground) 8%, transparent);
+  overflow: hidden;
+}
+.pw-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--theme-accent);
+  transition: width 0.34s var(--ease), background-color 0.24s var(--ease);
+}
+.pw-progress-fill[data-complete='true'] {
+  background: var(--theme-green);
+}
+.pw-steps {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+.pw-step-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 7px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel-hi);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 520;
+}
+.pw-step-tab:hover {
+  color: var(--ink);
+  border-color: var(--line-hi);
+  background: color-mix(in oklab, var(--theme-foreground) 5%, var(--theme-background));
+}
+.pw-step-tab.active {
+  color: var(--ink);
+  border-color: color-mix(in oklab, var(--theme-accent) 44%, transparent);
+  background: color-mix(in oklab, var(--theme-accent) 10%, var(--theme-background));
+  box-shadow: 0 2px 8px color-mix(in oklab, var(--theme-accent) 10%, transparent);
+}
+.pw-step-tab[data-status='granted']:not(.active) {
+  color: var(--ink);
+  border-color: color-mix(in oklab, var(--theme-green) 24%, transparent);
+  background: color-mix(in oklab, var(--theme-green) 5%, var(--theme-background));
+}
+.pw-step-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  background: color-mix(in oklab, var(--theme-foreground) 8%, transparent);
+  color: var(--muted);
+}
+.pw-step-tab.active .pw-step-dot {
+  background: color-mix(in oklab, var(--theme-accent) 18%, transparent);
+  color: var(--accent);
+}
+.pw-step-dot .ico {
+  display: none;
+  width: 11px;
+  height: 11px;
+}
+.pw-step-tab[data-status='granted'] .pw-step-dot {
+  background: color-mix(in oklab, var(--theme-green) 18%, transparent);
+  color: var(--success);
+}
+.pw-step-tab[data-status='granted'] .pw-step-num {
+  display: none;
+}
+.pw-step-tab[data-status='granted'] .pw-step-dot .ico {
+  display: block;
+}
+.pw-step-tab.just-granted .pw-step-dot {
+  animation: pw-check-pop 0.42s var(--ease);
+}
+.pw-step-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Main Step Stage */
+.pw-stage {
+  padding: 20px 24px 18px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+}
+.pw-card {
+  display: grid;
+  gap: 16px;
+}
+.pw-step-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.pw-step-icon {
+  width: 46px;
+  height: 46px;
+  border-radius: 13px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  background: color-mix(in oklab, var(--theme-accent) 11%, var(--theme-background));
+  border: 1px solid color-mix(in oklab, var(--theme-accent) 22%, transparent);
+  color: var(--accent);
+  transition: background-color 0.24s var(--ease), border-color 0.24s var(--ease), color 0.24s var(--ease);
+}
+.pw-card[data-status='granted'] .pw-step-icon {
+  background: color-mix(in oklab, var(--theme-green) 13%, var(--theme-background));
+  border-color: color-mix(in oklab, var(--theme-green) 30%, transparent);
+  color: var(--success);
+}
+.pw-step-icon .ico {
+  width: 22px;
+  height: 22px;
+}
+.pw-step-title {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.pw-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pw-title-row h3 {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.3px;
+  color: var(--ink);
+}
+.pw-role-tag {
+  font-size: 11px;
+  font-weight: 560;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: var(--muted);
+  background: color-mix(in oklab, var(--theme-foreground) 6%, transparent);
+  border: 1px solid var(--line);
+}
+.pw-step-sub {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.pw-status-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 560;
+  border: 1px solid var(--line-hi);
+  background: var(--panel-hi);
+  color: var(--muted);
+}
+.pw-status-pill .ico {
+  width: 14px;
+  height: 14px;
+}
+.pw-status-pill[data-status='granted'] {
+  color: var(--success);
+  background: color-mix(in oklab, var(--theme-green) 14%, var(--theme-background));
+  border-color: color-mix(in oklab, var(--theme-green) 32%, transparent);
+}
+.pw-status-pill[data-status='reconnecting'] {
+  color: var(--accent);
+  background: color-mix(in oklab, var(--theme-accent) 12%, var(--theme-background));
+  border-color: color-mix(in oklab, var(--theme-accent) 28%, transparent);
+}
+.pw-status-pill[data-status='missing'] {
+  color: var(--red);
+  background: color-mix(in oklab, var(--theme-red) 9%, var(--theme-background));
+  border-color: color-mix(in oklab, var(--theme-red) 24%, transparent);
+}
+.pw-card.just-granted .pw-status-pill {
+  animation: pw-check-pop 0.42s var(--ease);
+}
+
+.pw-step-desc {
+  font-size: 13.5px;
+  line-height: 1.58;
+  color: var(--ink);
+}
+
+.pw-action-box {
+  display: grid;
+  gap: 10px;
+  padding: 15px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--panel-hi);
+}
+.pw-action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.pw-primary-btn {
+  padding: 10px 16px;
+  font-size: 13.5px;
+  border-radius: 11px;
+}
+.pw-primary-btn .ico {
+  width: 15px;
+  height: 15px;
+}
+.pw-live-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.pw-live-note[data-status='granted'] {
+  color: var(--success);
+  font-weight: 530;
+}
+.pw-live-note[data-status='reconnecting'] {
+  color: var(--accent);
+}
+.pw-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--theme-accent);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--theme-accent) 20%, transparent);
+  animation: vision-dot-pulse 1.6s ease-in-out infinite;
+}
+.pw-live-note[data-status='granted'] .pw-live-dot {
+  background: var(--theme-green);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--theme-green) 22%, transparent);
+  animation: none;
+}
+.pw-settings-hint {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+/* Stale TCC entry helper ("Already switched ON?") */
+.pw-stale-helper {
+  border-radius: 13px;
+  border: 1px solid var(--line);
+  background: color-mix(in oklab, var(--theme-foreground) 2%, var(--theme-background));
+  overflow: hidden;
+}
+.pw-stale-helper summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 14px;
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--ink);
+}
+.pw-stale-helper summary::-webkit-details-marker {
+  display: none;
+}
+.pw-stale-helper summary .ico {
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+  transition: transform 0.16s var(--ease);
+}
+.pw-stale-helper[open] summary .ico {
+  transform: rotate(90deg);
+}
+.pw-stale-body {
+  padding: 0 14px 14px 35px;
+  display: grid;
+  gap: 10px;
+}
+.pw-stale-body p {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.pw-stale-body code {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line-hi);
+  background: var(--panel);
+  color: var(--ink);
+}
+.pw-stale-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pw-reveal-btn {
+  padding: 7px 12px;
+  font-size: 12.5px;
+}
+.pw-reveal-btn .ico {
+  width: 15px;
+  height: 15px;
+}
+
+/* Inline in-app screen toggles inside Step 3 (Screen Recording) */
+.pw-toggles {
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--panel-hi);
+  padding: 12px 15px 6px;
+}
+.pw-toggles-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 580;
+  color: var(--muted);
+  padding-bottom: 8px;
+}
+.pw-toggles-head .ico {
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+}
+.pw-toggles .switch-row {
+  padding: 10px 0;
+}
+
+/* Celebratory All Set Summary */
+.pw-complete {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 8px 4px 4px;
+}
+.pw-complete-badge {
+  width: 56px;
+  height: 56px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  color: var(--success);
+  background: color-mix(in oklab, var(--theme-green) 15%, var(--theme-background));
+  border: 1px solid color-mix(in oklab, var(--theme-green) 32%, transparent);
+  animation: pw-check-pop 0.45s var(--ease);
+}
+.pw-complete-badge .ico {
+  width: 30px;
+  height: 30px;
+}
+.pw-complete h3 {
+  font: 500 24px/1.2 var(--display);
+  letter-spacing: -0.6px;
+  color: var(--ink);
+}
+.pw-complete-copy {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
+  max-width: 440px;
+}
+.pw-summary-grid {
+  width: 100%;
+  display: grid;
+  gap: 7px;
+  margin-top: 8px;
+  text-align: left;
+}
+.pw-summary-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--panel-hi);
+  color: var(--ink);
+  text-align: left;
+  white-space: normal;
+}
+.pw-summary-item:hover {
+  border-color: var(--line-hi);
+  background: color-mix(in oklab, var(--theme-foreground) 5%, var(--theme-background));
+}
+.pw-summary-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--success);
+  background: color-mix(in oklab, var(--theme-green) 12%, var(--theme-background));
+}
+.pw-summary-icon .ico {
+  width: 16px;
+  height: 16px;
+}
+.pw-summary-text {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+}
+.pw-summary-text strong {
+  font-size: 13px;
+  color: var(--ink);
+}
+.pw-summary-text small {
+  font-size: 12px;
+  color: var(--muted);
+}
+.pw-summary-check {
+  flex: none;
+  color: var(--success);
+}
+.pw-summary-check .ico {
+  width: 18px;
+  height: 18px;
+}
+
+/* Footer */
+.pw-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 24px 18px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in oklab, var(--theme-foreground) 2%, var(--theme-background));
+}
+.pw-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.pw-footer button {
+  padding: 8px 14px;
+  font-size: 13px;
+}
+.pw-footer .ico {
+  width: 14px;
+  height: 14px;
+}
+
+@keyframes pw-check-pop {
+  0% { transform: scale(0.86); }
+  55% { transform: scale(1.08); }
+  100% { transform: scale(1); }
+}
+
+@media (max-width: 580px) {
+  .perm-guided-card {
+    flex-wrap: wrap;
+  }
+  .perm-guided-btn {
+    width: 100%;
+  }
+  .pw-steps {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .pw-step-label {
+    display: none;
+  }
+  .pw-step-head {
+    flex-wrap: wrap;
+  }
+}

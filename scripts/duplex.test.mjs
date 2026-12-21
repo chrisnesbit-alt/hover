@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Captions, DuplexPeer } from '../public/duplex.js'
+import { Captions, DuplexPeer, isWaitingFiller } from '../public/duplex.js'
 import { Conversation } from '../public/audio.js'
+import { voiceLine, voiceToolName } from '../public/voice-receipts.js'
 
 test('Overlapping live speakers retain separate captions, never interim text', () => {
   const queue = new Captions()
@@ -152,7 +153,12 @@ function rig(t, send = async () => ({ sdp: 'answer' })) {
 }
 test('Duplex replies on inbound events channel, honors mute and never issues a text/audio command over data', async (t) => {
   const operations = []
+  const diags = []
   const { peer, pcs, mic } = rig(t, async (op, data) => {
+    if (op === 'voice_diag') {
+      diags.push(data)
+      return { ok: true }
+    }
     operations.push(op)
     if (op === 'voice_tool') {
       assert.equal(data.name, 'save_memory')
@@ -173,6 +179,16 @@ test('Duplex replies on inbound events channel, honors mute and never issues a t
   assert.equal(remote.output[1].result.saved, true)
   assert.equal(remote.output[2].is_error, true)
   assert.deepEqual(operations, ['voice_offer', 'voice_tool'])
+  assert.deepEqual(
+    diags.map((d) => [d.kind, d.name, d.callId, d.preIpc]),
+    [
+      ['function_call_received', 'save_memory', 'a', false],
+      ['function_call_error', 'save_memory', 'a', true],
+      ['function_call_received', 'save_memory', 'b', false],
+      ['function_call_received', 'approve', 'blocked', false],
+      ['function_call_error', 'approve', 'blocked', true],
+    ],
+  )
   await peer.end()
   assert(!mic.enabled && pcs[0].closed && peer.acknowledged)
   assert.deepEqual(local.output, [])
@@ -214,9 +230,11 @@ test('Stop preempts pending tools and stale results cannot replay after cancella
   const { peer, pcs } = rig(t, async (op, obj) =>
     op === 'voice_offer'
       ? { sdp: 'answer' }
-      : obj.name === 'pause_or_stop_agent'
-        ? { stopped: true }
-        : pending.promise,
+      : op === 'voice_diag'
+        ? { ok: true }
+        : obj.name === 'pause_or_stop_agent'
+          ? { stopped: true }
+          : pending.promise,
   )
   await peer.attach()
   peer.setMuted(false)
@@ -338,4 +356,215 @@ test('Streaming audio schedules a shallow lead, drops surplus silence and clears
   assert.equal(player.samples, 0)
   assert.equal(player.until, 0)
   assert.equal(player.playing.size, 0)
+})
+test('Duplex accepts args/id fallbacks, parses JSON-stringified arguments and reports diagnostics on errors and drops', async (t) => {
+  const toolCalls = []
+  const diags = []
+  const { peer, pcs, received } = rig(t, async (op, data) => {
+    if (op === 'voice_offer') return { sdp: 'answer' }
+    if (op === 'voice_diag') {
+      diags.push(data)
+      return { ok: true }
+    }
+    if (op === 'voice_tool') {
+      toolCalls.push(data)
+      if (data.callId === 'ipc-fail') throw Error('Desktop interlock busy')
+      return { ok: true, goal: data.args.goal }
+    }
+    return {}
+  })
+  await peer.attach()
+  peer.setMuted(false)
+  const { remote } = pcs[0]
+
+  // 1. `id` + `args` object fallback
+  await peer.invoke({ name: 'run_desktop_task', id: 'c1', args: { goal: 'Close System Settings' } })
+  // 2. JSON-stringified `arguments`
+  await peer.invoke({
+    name: 'run_desktop_task',
+    call_id: 'c2',
+    arguments: JSON.stringify({ goal: 'Quit Safari' }),
+  })
+  // 3. JSON-stringified `args`
+  await peer.invoke({
+    name: 'save_memory',
+    id: 'c3',
+    args: JSON.stringify({ fact: 'likes tea' }),
+  })
+  // 4. Malformed JSON string arguments -> pre-IPC error + function_result error
+  await peer.invoke({ name: 'run_desktop_task', call_id: 'bad-json', arguments: '{not-json' })
+  // 5. Missing call_id/name -> dropped with diagnostic
+  await peer.invoke({ name: 'run_desktop_task' })
+  // 6. IPC error -> function_call_error with preIpc: false
+  await peer.invoke({ name: 'run_desktop_task', call_id: 'ipc-fail', arguments: { goal: 'Click' } })
+  // 7. Malformed JSON on DataChannel -> event_dropped
+  remote.onmessage({ data: '{broken' })
+  // 8. Server error frame -> server_error diagnostic + fail
+  remote.incoming({ event_type: 'error', error: { message: 'quota exhausted' } })
+
+  assert.deepEqual(
+    toolCalls.map((c) => [c.callId, c.name, c.args]),
+    [
+      ['c1', 'run_desktop_task', { goal: 'Close System Settings' }],
+      ['c2', 'run_desktop_task', { goal: 'Quit Safari' }],
+      ['c3', 'save_memory', { fact: 'likes tea' }],
+      ['ipc-fail', 'run_desktop_task', { goal: 'Click' }],
+    ],
+  )
+  assert.equal(remote.output[0].call_id, 'c1')
+  assert.equal(remote.output[0].is_error, false)
+  assert.equal(remote.output[1].call_id, 'c2')
+  assert.equal(remote.output[1].is_error, false)
+  assert.equal(remote.output[2].call_id, 'c3')
+  assert.equal(remote.output[2].is_error, false)
+  assert.equal(remote.output[3].call_id, 'bad-json')
+  assert.equal(remote.output[3].is_error, true)
+  assert.match(remote.output[3].result.error, /Malformed JSON/)
+  assert.equal(remote.output[4].call_id, 'ipc-fail')
+  assert.equal(remote.output[4].is_error, true)
+  assert.equal(remote.output[4].result.error, 'Desktop interlock busy')
+
+  assert(diags.some((d) => d.kind === 'function_call_received' && d.callId === 'c1'))
+  assert(diags.some((d) => d.kind === 'function_call_error' && d.callId === 'bad-json' && d.preIpc === true))
+  assert(diags.some((d) => d.kind === 'function_call_dropped' && d.name === 'run_desktop_task' && d.preIpc === true))
+  assert(diags.some((d) => d.kind === 'function_call_error' && d.callId === 'ipc-fail' && d.preIpc === false))
+  assert(diags.some((d) => d.kind === 'event_dropped' && /Malformed JSON/.test(d.detail)))
+  assert(diags.some((d) => d.kind === 'server_error' && d.detail === 'quota exhausted'))
+  assert(received.some((e) => e.type === 'ended'))
+})
+
+test('Duplex dispatches skydive_act tool calls and maps skydive_act receipts cleanly', async (t) => {
+  const toolCalls = []
+  const { peer, pcs } = rig(t, async (op, data) => {
+    if (op === 'voice_offer') return { sdp: 'answer' }
+    if (op === 'voice_diag') return { ok: true }
+    if (op === 'voice_tool') {
+      toolCalls.push(data)
+      return { ok: true, action: data.args.action }
+    }
+    return {}
+  })
+  await peer.attach()
+  peer.setMuted(false)
+  const { remote } = pcs[0]
+
+  await peer.invoke({
+    name: 'skydive_act',
+    call_id: 'sky-1',
+    arguments: { action: 'click', x: 0.42, y: 0.68, label: 'Play button' },
+  })
+  await peer.invoke({
+    name: 'skydive_act',
+    id: 'sky-2',
+    args: JSON.stringify({ action: 'key', key: 'cmd+l' }),
+  })
+
+  assert.deepEqual(
+    toolCalls.map((c) => [c.callId, c.name, c.args]),
+    [
+      ['sky-1', 'skydive_act', { action: 'click', x: 0.42, y: 0.68, label: 'Play button' }],
+      ['sky-2', 'skydive_act', { action: 'key', key: 'cmd+l' }],
+    ],
+  )
+  assert.equal(remote.output[0].call_id, 'sky-1')
+  assert.equal(remote.output[0].is_error, false)
+  assert.equal(remote.output[1].call_id, 'sky-2')
+  assert.equal(remote.output[1].is_error, false)
+
+  assert.equal(voiceToolName('skydive_act'), 'Direct action')
+  assert.deepEqual(voiceLine({ type: 'tool', name: 'skydive_act', ok: true, receipt: 'acted' }), {
+    role: 'tool',
+    final: true,
+    tone: 'success',
+    glyph: 'check-circle',
+    firecrawl: false,
+    text: 'Direct action sent',
+  })
+  assert.deepEqual(voiceLine({ type: 'tool', name: 'skydive_act', ok: true, receipt: 'preview' }), {
+    role: 'tool',
+    final: true,
+    tone: 'note',
+    glyph: 'eye',
+    firecrawl: false,
+    text: 'Preview only. No input sent.',
+  })
+  assert.deepEqual(
+    voiceLine({ type: 'tool', name: 'skydive_act', ok: false, receipt: 'accessibility' }),
+    {
+      role: 'tool',
+      final: true,
+      tone: 'stopped',
+      glyph: 'warning-circle',
+      text: 'Check Accessibility in Desktop setup.',
+      access: true,
+    },
+  )
+})
+
+test('Duplex stuck-waiting watchdog fires after 3 idle waiting fillers in 25s and stays quiet while a tool runs', async (t) => {
+  const diags = []
+  const pendingTool = Promise.withResolvers()
+  const { peer } = rig(t, async (op) => {
+    if (op === 'voice_offer') return { sdp: 'answer' }
+    if (op === 'voice_diag') {
+      diags.push(op)
+      return { ok: true }
+    }
+    if (op === 'voice_tool') return pendingTool.promise
+    return {}
+  })
+  const diagEvents = []
+  const origSend = peer.send
+  peer.send = async (op, data) => {
+    if (op === 'voice_diag') diagEvents.push(data)
+    return origSend(op, data)
+  }
+  await peer.attach()
+  peer.setMuted(false)
+
+  assert.equal(isWaitingFiller("I'm still waiting on confirmation."), true)
+  assert.equal(isWaitingFiller('It is taking a second to finish.'), true)
+  assert.equal(isWaitingFiller("I'll let you know the moment it lands."), true)
+  assert.equal(isWaitingFiller('Done, I clicked the play button.'), false)
+
+  // 1. While a real tool is in flight (activeTools > 0), 3 waiting fillers must NOT trigger.
+  const inflight = peer.invoke({
+    name: 'run_desktop_task',
+    call_id: 'busy-1',
+    arguments: { goal: 'Open Notes' },
+  })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(peer.activeTools, 1)
+  assert.equal(peer.trackStall({ type: 'text', role: 'agent', text: 'Still waiting on confirmation.' }, 1000), false)
+  assert.equal(peer.trackStall({ type: 'text', role: 'agent', text: 'Taking a second here.' }, 5000), false)
+  assert.equal(peer.trackStall({ type: 'text', role: 'agent', text: "I'll let you know the second it finishes." }, 9000), false)
+  assert.equal(diagEvents.filter((d) => d.kind === 'duplex_stall_detected').length, 0)
+
+  pendingTool.resolve({ ok: true })
+  await inflight
+  assert.equal(peer.activeTools, 0)
+  assert.equal(peer.pending.size, 0)
+
+  // 2. Non-filler or user speech resets the streak, and >25s spacing ages out old hits.
+  assert.equal(peer.trackStall({ type: 'text', role: 'agent', text: 'Still waiting on that.' }, 10000), false)
+  assert.equal(peer.trackStall({ type: 'text', role: 'agent', text: 'Taking a second.' }, 15000), false)
+  assert.equal(peer.trackStall({ type: 'text', role: 'agent', text: 'Okay, here is what I see.' }, 18000), false)
+  assert.equal(peer.trackStall({ type: 'text', role: 'agent', text: 'Still waiting on confirmation.' }, 20000), false)
+  assert.equal(peer.trackStall({ type: 'text', role: 'agent', text: 'Taking a second.' }, 46000), false)
+  assert.equal(diagEvents.filter((d) => d.kind === 'duplex_stall_detected').length, 0)
+
+  // 3. Three consecutive idle waiting fillers within 25s emit duplex_stall_detected via live captions.
+  const emitAgentCaption = (id, text) => {
+    peer.content({ event_type: 'output.transcript.start', transcript_id: id, source: 'model' })
+    peer.content({ event_type: 'output.transcript.delta', transcript_id: id, text })
+    peer.content({ event_type: 'output.transcript.stop', transcript_id: id })
+  }
+  emitAgentCaption('s1', "I'm still waiting on confirmation.")
+  emitAgentCaption('s2', 'It is taking a second.')
+  assert.equal(diagEvents.filter((d) => d.kind === 'duplex_stall_detected').length, 0)
+  emitAgentCaption('s3', "I'll let you know the moment it comes through.")
+  const stalls = diagEvents.filter((d) => d.kind === 'duplex_stall_detected')
+  assert.equal(stalls.length, 1)
+  assert.equal(stalls[0].id, 'test')
+  assert(diags.length > 0)
 })

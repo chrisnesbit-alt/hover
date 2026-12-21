@@ -17,15 +17,17 @@ export function accessPrompt(state, issue = '', setup = false) {
     )
   const access = desktopAccess(p)
   const enable = desktop && !state.prefs.screen
-  const focus = /^Check (Accessibility|Input Monitoring|Screen Recording) in Desktop setup\.$/.exec(issue)?.[1]
+  const focus = /^Check (Accessibility|Input Monitoring|Screen Recording|Camera) in Desktop setup\.$/.exec(issue)?.[1]
   const steps =
-    !desktop || (!setup && focus === 'Screen Recording')
+    !desktop || (!setup && (focus === 'Screen Recording' || focus === 'Camera'))
       ? []
       : setup || !focus
         ? access.missing
         : access.missing.filter(([, label]) => label === focus)
   if (/Screen Recording|Screen capture/i.test(issue) && !p.capture)
     steps.push(['capture', 'Screen Recording'])
+  if (/camera|webcam/i.test(issue) && !p.camera)
+    steps.push(['camera', 'Camera'])
   if (/microphone|audio input|NotAllowedError/i.test(issue) && !p.microphone)
     steps.push(['microphone', 'Microphone'])
   if (enable)
@@ -53,4 +55,16 @@ export function accessPrompt(state, issue = '', setup = false) {
       hint: 'Access is on. Restart Hover if the input monitor stays offline.',
     }
   return { steps, label: '', hint: 'Desktop control is ready.' }
+}
+
+export function firstMissingPermission(state, issue = '') {
+  const prompt = accessPrompt(state || { permissions: {}, prefs: { screen: true } }, issue, false)
+  if (prompt.steps?.length) return prompt.steps[0][0]
+  const p = state?.permissions || {}
+  if (!p.accessibility) return 'accessibility'
+  if (!p.monitor) return 'monitor'
+  if (!p.capture) return 'capture'
+  if (!p.microphone) return 'microphone'
+  if (!p.camera) return 'camera'
+  return ''
 }

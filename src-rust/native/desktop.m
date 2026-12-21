@@ -12,6 +12,7 @@
 #import <os/lock.h>
 #import <signal.h>
 #import <stdatomic.h>
+#import <errno.h>
 #import <unistd.h>
 #import "system-plane.h"
 
@@ -20,7 +21,25 @@ static void onMain(void (^action)(void)){
 }
 static __weak NSWindow *hoverWidget;
 static _Atomic NSInteger overlayWindowNumber = 0;
+static _Atomic bool overlayProtectCapture = false;
 static _Atomic pid_t lastExternalApp = 0;
+
+static BOOL protectCaptureEnv(void) {
+    const char *raw = getenv("HOVER_PROTECT_CAPTURE");
+    if (!raw) return NO;
+    NSString *s = [[NSString stringWithUTF8String:raw]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        .lowercaseString;
+    if (!s.length) return NO;
+    return !([s isEqualToString:@"0"] || [s isEqualToString:@"false"] ||
+             [s isEqualToString:@"no"] || [s isEqualToString:@"off"]);
+}
+
+static NSWindowSharingType overlaySharingType(void) {
+    return (atomic_load(&overlayProtectCapture) || protectCaptureEnv())
+        ? NSWindowSharingNone
+        : NSWindowSharingReadOnly;
+}
 void rd_track_widget(void *handle) {
     NSWindow *window = (__bridge NSWindow *)handle;
     onMain(^{
@@ -40,9 +59,79 @@ void rd_track_widget(void *handle) {
         });
     });
 }
-void rd_track_overlay(void *handle) {
+void rd_track_overlay(void *handle, bool protectCapture) {
     NSWindow *window = (__bridge NSWindow *)handle;
-    onMain(^{ atomic_store(&overlayWindowNumber, window ? window.windowNumber : 0); });
+    atomic_store(&overlayProtectCapture, protectCapture);
+    onMain(^{
+        atomic_store(&overlayWindowNumber, window ? window.windowNumber : 0);
+        if (window) {
+            window.level = NSFloatingWindowLevel;
+            window.ignoresMouseEvents = YES;
+            window.sharingType = overlaySharingType();
+        }
+    });
+}
+static CGDirectDisplayID screenID(NSScreen *screen);
+static CGDirectDisplayID displayForRect(CGRect window);
+static NSDictionary *top(void);
+void rd_overlay_display(void *handle, uint32_t targetDisplay) {
+    NSWindow *window = (__bridge NSWindow *)handle;
+    if (!window) return;
+    onMain(^{
+        NSScreen *screen = nil;
+        if (targetDisplay) {
+            for (NSScreen *candidate in NSScreen.screens) {
+                if (screenID(candidate) == targetDisplay) {
+                    screen = candidate;
+                    break;
+                }
+            }
+        }
+        if (!screen) {
+            NSDictionary *front = top();
+            if (front) {
+                NSDictionary *b = front[@"bounds"];
+                CGRect r = CGRectMake([b[@"x"] doubleValue], [b[@"y"] doubleValue],
+                                      [b[@"w"] doubleValue], [b[@"h"] doubleValue]);
+                CGDirectDisplayID activeDisplay = displayForRect(r);
+                if (activeDisplay) {
+                    for (NSScreen *candidate in NSScreen.screens) {
+                        if (screenID(candidate) == activeDisplay) {
+                            screen = candidate;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!screen) screen = hoverWidget.screen;
+        if (!screen) {
+            NSPoint mouse = NSEvent.mouseLocation;
+            for (NSScreen *candidate in NSScreen.screens) {
+                if (NSPointInRect(mouse, candidate.frame)) {
+                    screen = candidate;
+                    break;
+                }
+            }
+        }
+        if (!screen) screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+        if (!screen) return;
+        NSRect frame = screen.visibleFrame;
+        window.opaque = NO;
+        window.backgroundColor = NSColor.clearColor;
+        window.hasShadow = NO;
+        window.ignoresMouseEvents = YES;
+        window.hidesOnDeactivate = NO;
+        window.level = NSFloatingWindowLevel;
+        window.sharingType = overlaySharingType();
+        window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+        if (!NSEqualRects(window.frame, frame)) {
+            [window setFrame:frame display:NO animate:NO];
+        }
+        atomic_store(&overlayWindowNumber, window.windowNumber);
+        [window orderFrontRegardless];
+    });
 }
 bool rd_widget_active(void *handle) {
     NSWindow *window = (__bridge NSWindow *)handle;
@@ -1466,6 +1555,10 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
 }
 @end
 static RDWindowStream *feed = nil;
+static SCContentFilter *liveFilter API_AVAILABLE(macos(14.0)) = nil;
+static CGDirectDisplayID liveFilterDisplay = 0;
+static CFAbsoluteTime liveFilterStamp = 0;
+static NSString *const liveFilterLock = @"RDLiveFilterLock";
 void rd_release_capture(void) {
     @autoreleasepool {
         RDWindowStream *old = nil;
@@ -1474,6 +1567,13 @@ void rd_release_capture(void) {
             feed = nil;
         }
         [old end];
+        if (@available(macOS 14.0, *)) {
+            @synchronized(liveFilterLock) {
+                liveFilter = nil;
+                liveFilterDisplay = 0;
+                liveFilterStamp = 0;
+            }
+        }
     }
 }
 static id windowFrame(CGWindowID wid, SCContentFilter *filter, SCStreamConfiguration *config) {
@@ -1657,6 +1757,270 @@ char *rd_capture(unsigned int wid, double x, double y, double w, double h, bool 
     }
 }
 
+static bool elementIsSecure(AXUIElementRef el) {
+    if (!el) return false;
+    NSString *subrole = validText(attribute(el, @"AXSubrole"));
+    if ([subrole isEqualToString:@"AXSecureTextField"]) return true;
+    NSString *role = validText(attribute(el, @"AXRole"));
+    if ([role isEqualToString:@"AXSecureTextField"]) return true;
+    return false;
+}
+
+bool rd_focused_secure(void) {
+    @autoreleasepool {
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        NSString *bundle = front.bundleIdentifier.lowercaseString ?: @"";
+        if ([bundle isEqualToString:@"com.apple.securityagent"] ||
+            [bundle isEqualToString:@"com.apple.passwords"] ||
+            [bundle isEqualToString:@"com.apple.keychainaccess"]) {
+            return true;
+        }
+        if (!AXIsProcessTrusted()) return false;
+        AXUIElementRef sys = AXUIElementCreateSystemWide();
+        if (sys) {
+            AXUIElementSetMessagingTimeout(sys, 0.05);
+            id focused = attribute(sys, @"AXFocusedUIElement");
+            CFRelease(sys);
+            if (focused && elementIsSecure((__bridge AXUIElementRef)focused)) return true;
+        }
+        pid_t pid = front.processIdentifier;
+        if (pid == getpid()) pid = atomic_load(&lastExternalApp);
+        if (pid > 0 && pid != getpid()) {
+            AXUIElementRef app = AXUIElementCreateApplication(pid);
+            if (app) {
+                AXUIElementSetMessagingTimeout(app, 0.05);
+                id focused = attribute(app, @"AXFocusedUIElement");
+                CFRelease(app);
+                if (focused && elementIsSecure((__bridge AXUIElementRef)focused)) return true;
+            }
+        }
+        return false;
+    }
+}
+
+char *rd_live_display_context(void) {
+    @autoreleasepool {
+        CGDirectDisplayID targetDisplay = 0;
+        NSDictionary *front = top();
+        if (front) {
+            NSDictionary *b = front[@"bounds"];
+            CGRect r = CGRectMake([b[@"x"] doubleValue], [b[@"y"] doubleValue],
+                                  [b[@"w"] doubleValue], [b[@"h"] doubleValue]);
+            targetDisplay = displayForRect(r);
+        }
+        if (!targetDisplay) {
+            __block CGDirectDisplayID widgetDisp = 0;
+            onMain(^{ widgetDisp = screenID(hoverWidget.screen); });
+            targetDisplay = widgetDisp;
+        }
+        if (!targetDisplay || !CGDisplayIsActive(targetDisplay)) {
+            targetDisplay = CGMainDisplayID();
+        }
+        CGRect dbounds = CGDisplayBounds(targetDisplay);
+        NSMutableArray *windows = [NSMutableArray new];
+        for (NSDictionary *d in visibleWindows()) {
+            pid_t pid = [d[(id)kCGWindowOwnerPID] intValue];
+            if (pid == getpid()) continue;
+            if ([d[(id)kCGWindowAlpha] doubleValue] < 0.05) continue;
+            if ([d[(id)kCGWindowLayer] intValue] < 0) continue;
+            CGRect r = windowRect(d);
+            if (r.size.width < 20 || r.size.height < 20) continue;
+            if (!CGRectIntersectsRect(r, dbounds)) continue;
+            NSString *owner = d[(id)kCGWindowOwnerName] ?: @"";
+            if ([@[ @"Dock", @"Window Server", @"WindowManager", @"Control Center" ] containsObject:owner])
+                continue;
+            [windows addObject:@{
+                @"id" : d[(id)kCGWindowNumber] ?: @0,
+                @"pid" : @(pid),
+                @"app" : owner,
+                @"title" : d[(id)kCGWindowName] ?: @"",
+                @"bounds" : box(r)
+            }];
+        }
+        return encoded(@{
+            @"display_id" : @(targetDisplay),
+            @"bounds" : box(dbounds),
+            @"windows" : windows
+        });
+    }
+}
+
+static NSData *encodeJpegQuality(CGImageRef image, double quality) {
+    NSMutableData *data = [NSMutableData new];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, NULL);
+    if (!dest) return nil;
+    CGImageDestinationAddImage(
+        dest, image,
+        (__bridge CFDictionaryRef)@{(id)kCGImageDestinationLossyCompressionQuality : @(quality)});
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    return ok ? data : nil;
+}
+
+static CGImageRef scaleCGImage(CGImageRef image, size_t width, size_t height) {
+    if (!image || width < 2 || height < 2) return NULL;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return NULL;
+    CGContextRef ctx = CGBitmapContextCreate(
+        NULL, width, height, 8, 0, cs, kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NULL;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height), image);
+    CGImageRef scaled = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return scaled;
+}
+
+static NSData *encodeJpegWithinBudget(CGImageRef image, size_t maxBytes) {
+    static const double qualities[] = {0.76, 0.64, 0.52, 0.40, 0.30, 0.22};
+    for (size_t i = 0; i < sizeof(qualities) / sizeof(qualities[0]); i++) {
+        NSData *data = encodeJpegQuality(image, qualities[i]);
+        if (data && (maxBytes == 0 || data.length <= maxBytes)) return data;
+    }
+    if (maxBytes == 0) return nil;
+    CGImageRef current = CGImageRetain(image);
+    static const double lowQualities[] = {0.45, 0.32, 0.22, 0.15};
+    for (int pass = 0; pass < 2; pass++) {
+        size_t w = MAX((size_t)2, (size_t)llround((double)CGImageGetWidth(current) * 0.75) & ~(size_t)1);
+        size_t h = MAX((size_t)2, (size_t)llround((double)CGImageGetHeight(current) * 0.75) & ~(size_t)1);
+        CGImageRef next = scaleCGImage(current, w, h);
+        CGImageRelease(current);
+        if (!next) return nil;
+        current = next;
+        for (size_t i = 0; i < sizeof(lowQualities) / sizeof(lowQualities[0]); i++) {
+            NSData *data = encodeJpegQuality(current, lowQualities[i]);
+            if (data && data.length <= maxBytes) {
+                CGImageRelease(current);
+                return data;
+            }
+        }
+    }
+    CGImageRelease(current);
+    return nil;
+}
+
+static SCContentFilter *liveDisplayFilter(CGDirectDisplayID requestedDisplay, CGDirectDisplayID *resolvedOut)
+    API_AVAILABLE(macos(14.0)) {
+    CGDirectDisplayID targetId = requestedDisplay ? requestedDisplay : CGMainDisplayID();
+    @synchronized(liveFilterLock) {
+        if (liveFilter && liveFilterDisplay == targetId &&
+            CFAbsoluteTimeGetCurrent() - liveFilterStamp < 3.0) {
+            if (resolvedOut) *resolvedOut = liveFilterDisplay;
+            return liveFilter;
+        }
+    }
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    __block SCContentFilter *built = nil;
+    __block CGDirectDisplayID foundId = 0;
+    pid_t selfPid = getpid();
+    [SCShareableContent
+        getShareableContentExcludingDesktopWindows:NO
+                               onScreenWindowsOnly:YES
+                                 completionHandler:^(SCShareableContent *c, NSError *err) {
+                                     (void)err;
+                                     if (c && c.displays.count) {
+                                         SCDisplay *display = nil;
+                                         for (SCDisplay *cand in c.displays) {
+                                             if (cand.displayID == targetId) {
+                                                 display = cand;
+                                                 break;
+                                             }
+                                         }
+                                         if (!display) display = c.displays.firstObject;
+                                         if (display) {
+                                             foundId = display.displayID;
+                                             SCRunningApplication *selfApp = nil;
+                                             for (SCRunningApplication *app in c.applications) {
+                                                 if (app.processID == selfPid) {
+                                                     selfApp = app;
+                                                     break;
+                                                 }
+                                             }
+                                             if (selfApp) {
+                                                 built = [[SCContentFilter alloc]
+                                                     initWithDisplay:display
+                                               excludingApplications:@[ selfApp ]
+                                                    exceptingWindows:@[]];
+                                             } else {
+                                                 NSMutableArray<SCWindow *> *excluded = [NSMutableArray new];
+                                                 for (SCWindow *win in c.windows) {
+                                                     if (win.owningApplication.processID == selfPid) {
+                                                         [excluded addObject:win];
+                                                     }
+                                                 }
+                                                 built = [[SCContentFilter alloc]
+                                                      initWithDisplay:display
+                                                     excludingWindows:excluded];
+                                             }
+                                         }
+                                     }
+                                     dispatch_semaphore_signal(ready);
+                                 }];
+    if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 1600 * NSEC_PER_MSEC)) || !built)
+        return nil;
+    @synchronized(liveFilterLock) {
+        liveFilter = built;
+        liveFilterDisplay = foundId;
+        liveFilterStamp = CFAbsoluteTimeGetCurrent();
+    }
+    if (resolvedOut) *resolvedOut = foundId;
+    return built;
+}
+
+char *rd_capture_live(uint32_t displayId, uint32_t maxEdge, size_t maxBytes) {
+    @autoreleasepool {
+        if (!CGPreflightScreenCaptureAccess()) return NULL;
+        if (@available(macOS 14.0, *)) {
+            CGDirectDisplayID resolved = 0;
+            SCContentFilter *filter = liveDisplayFilter(displayId, &resolved);
+            if (!filter || !resolved) return NULL;
+            CGRect dbounds = CGDisplayBounds(resolved);
+            double dw = dbounds.size.width > 0 ? dbounds.size.width : 1280.0;
+            double dh = dbounds.size.height > 0 ? dbounds.size.height : 720.0;
+            double cap = maxEdge > 0 ? (double)maxEdge : 1280.0;
+            double longest = MAX(dw, dh);
+            double scale = longest > cap ? (cap / longest) : 1.0;
+            size_t outW = MAX((size_t)2, (size_t)llround(dw * scale) & ~(size_t)1);
+            size_t outH = MAX((size_t)2, (size_t)llround(dh * scale) & ~(size_t)1);
+            SCStreamConfiguration *config = [SCStreamConfiguration new];
+            config.width = outW;
+            config.height = outH;
+            config.showsCursor = YES;
+            config.scalesToFit = YES;
+            config.capturesAudio = NO;
+            dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+            __block id owner = nil;
+            [SCScreenshotManager
+                captureImageWithFilter:filter
+                         configuration:config
+                     completionHandler:^(CGImageRef image, NSError *error) {
+                         (void)error;
+                         if (image) owner = (__bridge id)image;
+                         dispatch_semaphore_signal(ready);
+                     }];
+            if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC)) ||
+                !owner) {
+                @synchronized(liveFilterLock) {
+                    liveFilter = nil;
+                    liveFilterDisplay = 0;
+                    liveFilterStamp = 0;
+                }
+                return NULL;
+            }
+            CGImageRef image = (__bridge CGImageRef)owner;
+            NSData *jpeg = encodeJpegWithinBudget(image, maxBytes);
+            if (!jpeg) return NULL;
+            return encoded(@{
+                @"jpeg" : [jpeg base64EncodedStringWithOptions:0],
+                @"bounds" : box(dbounds)
+            });
+        }
+        return NULL;
+    }
+}
+
 static const int64_t rdTag = 0x52444658;
 static CFMachPortRef eventTap;
 static _Atomic bool listening = false;
@@ -1731,26 +2095,119 @@ int rd_permissions(void) {
                ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] ==
                         AVAuthorizationStatusAuthorized
                     ? 8
+                    : 0) |
+               ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] ==
+                        AVAuthorizationStatusAuthorized
+                    ? 32
                     : 0);
     }
 }
-void rd_request(int kind) {
+// Returns 0=not_determined, 1=restricted, 2=denied, 3=authorized.
+int rd_media_auth_status(int kind) {
     @autoreleasepool {
-        dispatch_async(dispatch_get_main_queue(), ^{
-          if (kind == 1) {
-              CGRequestScreenCaptureAccess();
-          } else if (kind == 2) {
-              AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)
-                                                @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES});
-          } else if (kind == 3) {
-              CGRequestListenEventAccess();
-          } else if (kind == 4) {
-              [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
-                                       completionHandler:^(BOOL ok) {
-                                         (void)ok;
-                                       }];
-          }
+        AVMediaType mediaType = nil;
+        if (kind == 4) {
+            mediaType = AVMediaTypeAudio;
+        } else if (kind == 5) {
+            mediaType = AVMediaTypeVideo;
+        } else {
+            return 0;
+        }
+        switch ([AVCaptureDevice authorizationStatusForMediaType:mediaType]) {
+            case AVAuthorizationStatusNotDetermined: return 0;
+            case AVAuthorizationStatusRestricted: return 1;
+            case AVAuthorizationStatusDenied: return 2;
+            case AVAuthorizationStatusAuthorized: return 3;
+        }
+        return 0;
+    }
+}
+// Triggers the native macOS permission request for the given kind.
+// Returns true ONLY when an in-app macOS prompt was shown (Microphone/Camera in
+// AVAuthorizationStatusNotDetermined) so the caller does not steal focus by
+// opening System Settings on top of the dialog. Returns false when the caller
+// should open the corresponding System Settings Privacy pane directly.
+bool rd_request(int kind) {
+    @autoreleasepool {
+        if (kind == 1) {
+            if (!CGPreflightScreenCaptureAccess()) {
+                onMain(^{
+                    CGRequestScreenCaptureAccess();
+                });
+            }
+            return false;
+        }
+        if (kind == 2) {
+            if (!AXIsProcessTrusted()) {
+                onMain(^{
+                    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)
+                                                      @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES});
+                });
+            }
+            return false;
+        }
+        if (kind == 3) {
+            if (!CGPreflightListenEventAccess()) {
+                onMain(^{
+                    CGRequestListenEventAccess();
+                });
+            }
+            return false;
+        }
+        if (kind == 4 || kind == 5) {
+            AVMediaType mediaType = (kind == 4) ? AVMediaTypeAudio : AVMediaTypeVideo;
+            AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:mediaType];
+            if (status == AVAuthorizationStatusNotDetermined) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [NSRunningApplication.currentApplication activateWithOptions:0];
+                    [AVCaptureDevice requestAccessForMediaType:mediaType
+                                             completionHandler:^(BOOL ok) {
+                                               (void)ok;
+                                             }];
+                });
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+}
+bool rd_open_permissions_pane(const char *section) {
+    @autoreleasepool {
+        if (!section || !section[0]) return false;
+        NSString *anchor = [NSString stringWithUTF8String:section];
+        if (!anchor.length) return false;
+        NSString *urlStr = [NSString
+            stringWithFormat:@"x-apple.systempreferences:com.apple.preference.security?Privacy_%@", anchor];
+        NSURL *target = [NSURL URLWithString:urlStr];
+        if (!target) return false;
+        __block BOOL opened = NO;
+        onMain(^{
+            opened = [NSWorkspace.sharedWorkspace openURL:target];
+            if (opened) {
+                for (NSRunningApplication *app in [NSRunningApplication
+                         runningApplicationsWithBundleIdentifier:@"com.apple.systempreferences"]) {
+                    [app unhide];
+                    [app activateWithOptions:0];
+                    break;
+                }
+            }
         });
+        return opened;
+    }
+}
+bool rd_reveal_path(const char *path) {
+    @autoreleasepool {
+        if (!path || !path[0]) return false;
+        NSString *filePath = [NSString stringWithUTF8String:path];
+        if (!filePath.length || ![NSFileManager.defaultManager fileExistsAtPath:filePath])
+            return false;
+        NSURL *url = [NSURL fileURLWithPath:filePath];
+        if (!url) return false;
+        onMain(^{
+            [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ url ]];
+        });
+        return true;
     }
 }
 bool rd_focus(int pid, unsigned int wid) {
@@ -1974,17 +2431,45 @@ static bool post(CGEventRef e) {
     return true;
 }
 bool rd_mouse(int kind, double x, double y, int count) {
-    CGEventType events[] = {kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGEventLeftMouseDragged};
     if (kind == 3) {
         CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 1, count);
         if (e)
             CGEventSetLocation(e, CGPointMake(x, y));
         return post(e);
     }
-    CGEventRef e = CGEventCreateMouseEvent(NULL, events[kind], CGPointMake(x, y), kCGMouseButtonLeft);
-    if (e)
+    CGEventType type;
+    CGMouseButton button = kCGMouseButtonLeft;
+    switch (kind) {
+        case 0: type = kCGEventLeftMouseDown; break;
+        case 1: type = kCGEventLeftMouseUp; break;
+        case 2: type = kCGEventLeftMouseDragged; break;
+        case 4: type = kCGEventRightMouseDown; button = kCGMouseButtonRight; break;
+        case 5: type = kCGEventRightMouseUp; button = kCGMouseButtonRight; break;
+        case 6: type = kCGEventMouseMoved; break;
+        default: return false;
+    }
+    CGEventRef e = CGEventCreateMouseEvent(NULL, type, CGPointMake(x, y), button);
+    if (e && kind != 6)
         CGEventSetIntegerValueField(e, kCGMouseEventClickState, count);
     return post(e);
+}
+bool rd_scroll(double x, double y, int dy, int dx) {
+    CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 2, dy, dx);
+    if (e)
+        CGEventSetLocation(e, CGPointMake(x, y));
+    return post(e);
+}
+bool rd_cursor_location(double *x, double *y) {
+    if (!x || !y)
+        return false;
+    CGEventRef loc = CGEventCreate(NULL);
+    if (!loc)
+        return false;
+    CGPoint p = CGEventGetLocation(loc);
+    CFRelease(loc);
+    *x = p.x;
+    *y = p.y;
+    return true;
 }
 bool rd_key(int code, bool command, const uint16_t *value, int length) {
     CGEventRef down = CGEventCreateKeyboardEvent(NULL, code, true);
@@ -2005,6 +2490,109 @@ bool rd_key(int code, bool command, const uint16_t *value, int length) {
     post(down);
     post(up);
     return true;
+}
+bool rd_key_flags(int code, uint64_t mask) {
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, code, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(NULL, code, false);
+    if (!down || !up) {
+        if (down)
+            CFRelease(down);
+        if (up)
+            CFRelease(up);
+        return false;
+    }
+    CGEventFlags flags = 0;
+    if (mask & 1ULL) flags |= kCGEventFlagMaskCommand;
+    if (mask & 2ULL) flags |= kCGEventFlagMaskShift;
+    if (mask & 4ULL) flags |= kCGEventFlagMaskAlternate;
+    if (mask & 8ULL) flags |= kCGEventFlagMaskControl;
+    CGEventSetFlags(down, flags);
+    CGEventSetFlags(up, 0);
+    post(down);
+    post(up);
+    return true;
+}
+static bool isSensitiveBundle(NSString *bundle) {
+    if (!bundle.length)
+        return false;
+    NSString *lower = bundle.lowercaseString;
+    return [lower isEqualToString:@"com.apple.securityagent"] ||
+           [lower isEqualToString:@"com.apple.passwords"] ||
+           [lower isEqualToString:@"com.apple.keychainaccess"];
+}
+// Pre-flight guard before direct Skydive pointer/scroll input at Quartz global (x, y).
+// Returns: 0 = safe, 1 = Accessibility missing, 2 = over Hover's own interactive window,
+// 3 = password manager / AXSecureTextField, 4 = Incognito-shielded private browser window.
+int rd_skydive_point_guard(double x, double y) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted())
+            return 1;
+        CGPoint p = CGPointMake(x, y);
+        for (NSDictionary *d in visibleWindows()) {
+            if ([d[(id)kCGWindowAlpha] doubleValue] < 0.05 || !CGRectContainsPoint(windowRect(d), p))
+                continue;
+            if (systemCursor(d) || systemPlane(d, p))
+                continue;
+            pid_t pid = [d[(id)kCGWindowOwnerPID] intValue];
+            if (pid == getpid()) {
+                NSInteger wnum = [d[(id)kCGWindowNumber] integerValue];
+                NSInteger knownOverlay = atomic_load(&overlayWindowNumber);
+                if (knownOverlay > 0 && wnum == knownOverlay)
+                    continue;
+                __block BOOL through = NO;
+                void (^inspect)(void) = ^{
+                    NSWindow *w = [NSApp windowWithWindowNumber:wnum];
+                    through = w && w.ignoresMouseEvents;
+                };
+                if (NSThread.isMainThread)
+                    inspect();
+                else
+                    dispatch_sync(dispatch_get_main_queue(), inspect);
+                if (through)
+                    continue;
+                return 2;
+            }
+            if ([d[(id)kCGWindowLayer] intValue] < 0)
+                continue;
+            NSRunningApplication *owner = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (owner && isSensitiveBundle(owner.bundleIdentifier))
+                return 3;
+            CGRect r = windowRect(d);
+            if (rd_window_private(pid, r.origin.x, r.origin.y, r.size.width, r.size.height))
+                return 4;
+            break;
+        }
+        AXUIElementRef sys = AXUIElementCreateSystemWide();
+        if (sys) {
+            AXUIElementSetMessagingTimeout(sys, 0.05);
+            AXUIElementRef hit = NULL;
+            if (AXUIElementCopyElementAtPosition(sys, (float)x, (float)y, &hit) == kAXErrorSuccess && hit) {
+                bool sec = elementIsSecure(hit);
+                CFRelease(hit);
+                if (sec) {
+                    CFRelease(sys);
+                    return 3;
+                }
+            }
+            CFRelease(sys);
+        }
+        return 0;
+    }
+}
+// Pre-flight guard before direct Skydive typing or keyboard shortcuts.
+// Returns: 0 = safe, 1 = Accessibility missing, 2 = Hover itself is frontmost,
+// 3 = focused AXSecureTextField or password manager.
+int rd_skydive_focus_guard(void) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted())
+            return 1;
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (front && front.processIdentifier == getpid())
+            return 2;
+        if (rd_focused_secure())
+            return 3;
+        return 0;
+    }
 }
 
 static BOOL focusedBrowserMatchesWindow(int pid, uint32_t wid, id focused) {
@@ -2271,6 +2859,149 @@ bool rd_hide_app(const char *appName) {
             }
         }
         return false;
+    }
+}
+static BOOL isProtectedQuitName(NSString *needle) {
+    static NSSet<NSString *> *blocked;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        blocked = [NSSet setWithArray:@[
+            @"hover",
+            @"reflexdesk",
+            @"app.reflexdesk.desktop",
+            @"finder",
+            @"com.apple.finder",
+            @"dock",
+            @"com.apple.dock",
+            @"windowserver",
+            @"window server",
+            @"windowmanager",
+            @"com.apple.windowmanager",
+            @"loginwindow",
+            @"com.apple.loginwindow",
+            @"systemuiserver",
+            @"com.apple.systemuiserver",
+            @"control center",
+            @"controlcenter",
+            @"com.apple.controlcenter",
+        ]];
+    });
+    if ([blocked containsObject:needle]) return YES;
+    NSRunningApplication *selfApp = NSRunningApplication.currentApplication;
+    if (selfApp.localizedName && [selfApp.localizedName.lowercaseString isEqualToString:needle])
+        return YES;
+    if (selfApp.bundleIdentifier && [selfApp.bundleIdentifier.lowercaseString isEqualToString:needle])
+        return YES;
+    return NO;
+}
+static BOOL isProtectedRunningApp(NSRunningApplication *app) {
+    if (!app) return YES;
+    pid_t pid = app.processIdentifier;
+    if (pid <= 0 || pid == getpid() || pid == NSRunningApplication.currentApplication.processIdentifier)
+        return YES;
+    NSString *selfBundle = NSRunningApplication.currentApplication.bundleIdentifier;
+    if (selfBundle.length && app.bundleIdentifier &&
+        [app.bundleIdentifier caseInsensitiveCompare:selfBundle] == NSOrderedSame)
+        return YES;
+    if (app.bundleIdentifier && isProtectedQuitName(app.bundleIdentifier.lowercaseString))
+        return YES;
+    if (app.localizedName && isProtectedQuitName(app.localizedName.lowercaseString))
+        return YES;
+    return NO;
+}
+static NSSet<NSString *> *quitTargetNames(NSString *clean) {
+    NSString *needle = clean.lowercaseString;
+    NSMutableSet<NSString *> *targets = [NSMutableSet setWithObject:needle];
+    if ([needle isEqualToString:@"system settings"] ||
+        [needle isEqualToString:@"system preferences"] ||
+        [needle isEqualToString:@"systempreferences"] ||
+        [needle isEqualToString:@"com.apple.systempreferences"]) {
+        [targets addObjectsFromArray:@[
+            @"system settings",
+            @"system preferences",
+            @"systempreferences",
+            @"com.apple.systempreferences",
+        ]];
+    }
+    return targets;
+}
+static BOOL runningAppMatchesTargets(NSRunningApplication *app, NSSet<NSString *> *targets) {
+    if (app.localizedName && [targets containsObject:app.localizedName.lowercaseString])
+        return YES;
+    if (app.bundleIdentifier) {
+        NSString *bid = app.bundleIdentifier.lowercaseString;
+        if ([targets containsObject:bid]) return YES;
+        NSRange dot = [bid rangeOfString:@"." options:NSBackwardsSearch];
+        if (dot.location != NSNotFound && dot.location + 1 < bid.length) {
+            NSString *tail = [bid substringFromIndex:dot.location + 1];
+            if (tail.length >= 2 && [targets containsObject:tail]) return YES;
+        }
+    }
+    if (app.bundleURL) {
+        NSString *stem = app.bundleURL.lastPathComponent.stringByDeletingPathExtension.lowercaseString;
+        if (stem.length && [targets containsObject:stem]) return YES;
+        NSBundle *bundle = [NSBundle bundleWithURL:app.bundleURL];
+        for (NSDictionary *info in @[ bundle.localizedInfoDictionary ?: @{}, bundle.infoDictionary ?: @{} ]) {
+            for (NSString *key in @[ @"CFBundleDisplayName", @"CFBundleName" ]) {
+                id val = info[key];
+                if ([val isKindOfClass:NSString.class] && [targets containsObject:((NSString *)val).lowercaseString])
+                    return YES;
+            }
+        }
+    }
+    return NO;
+}
+static BOOL runningAppTerminated(NSRunningApplication *app) {
+    if (!app || app.terminated) return YES;
+    pid_t pid = app.processIdentifier;
+    if (pid <= 0) return YES;
+    if ([NSRunningApplication runningApplicationWithProcessIdentifier:pid] == nil) return YES;
+    if (kill(pid, 0) != 0 && errno == ESRCH) return YES;
+    return NO;
+}
+// Returns: 1 = terminated, 0 = not running, -1 = refused/protected, -2 = still open / refused quit
+int rd_quit_app(const char *appName) {
+    @autoreleasepool {
+        if (!appName || !appName[0]) return 0;
+        NSString *raw = [NSString stringWithUTF8String:appName];
+        if (!raw) return 0;
+        NSString *clean = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!clean.length) return 0;
+        if ([clean.lowercaseString hasSuffix:@".app"] && clean.length > 4)
+            clean = [clean substringToIndex:clean.length - 4];
+        NSString *needle = clean.lowercaseString;
+        if (isProtectedQuitName(needle)) return -1;
+        NSSet<NSString *> *targets = quitTargetNames(clean);
+        NSMutableArray<NSRunningApplication *> *matches = [NSMutableArray new];
+        BOOL sawNonRegular = NO;
+        for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+            if (app.terminated) continue;
+            if (!runningAppMatchesTargets(app, targets)) continue;
+            if (app.activationPolicy != NSApplicationActivationPolicyRegular) {
+                sawNonRegular = YES;
+                continue;
+            }
+            if (isProtectedRunningApp(app)) return -1;
+            [matches addObject:app];
+        }
+        if (!matches.count) return sawNonRegular ? -1 : 0;
+        for (NSRunningApplication *app in matches) {
+            if (runningAppTerminated(app)) continue;
+            if (![app terminate] && !runningAppTerminated(app)) return -2;
+        }
+        BOOL allTerminated = NO;
+        for (int i = 0; i <= 30; i++) {
+            allTerminated = YES;
+            for (NSRunningApplication *app in matches) {
+                if (!runningAppTerminated(app)) {
+                    allTerminated = NO;
+                    break;
+                }
+            }
+            if (allTerminated) break;
+            if (i < 30) usleep(50 * 1000);
+        }
+        return allTerminated ? 1 : -2;
     }
 }
 // mode: 0 = set mute (percent != 0 -> muted), 1 = set absolute percent (0..100), 2 = step delta (percent = -10..+10)

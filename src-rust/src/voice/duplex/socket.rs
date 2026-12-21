@@ -82,22 +82,63 @@ impl Capture {
         Ok(json!({"event_type":"input.audio.append","data":STANDARD.encode(pcm)}))
     }
 }
+fn normalize_function_args(frame: &Value) -> Value {
+    let raw = frame
+        .get("arguments")
+        .filter(|v| !v.is_null())
+        .or_else(|| frame.get("args").filter(|v| !v.is_null()));
+    match raw {
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                json!({})
+            } else if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+                Value::Object(map)
+            } else {
+                Value::String(text.clone())
+            }
+        }
+        Some(other) => other.clone(),
+        None => json!({}),
+    }
+}
 pub(super) struct Pipe {
     capture: Mutex<Capture>,
     waiting: Mutex<HashMap<String, String>>,
     results: mpsc::Sender<Value>,
+    video: mpsc::Sender<Value>,
+    video_gate: Mutex<crate::voice::vision::VideoGate>,
 }
 impl Pipe {
-    fn new() -> (Self, mpsc::Receiver<Value>) {
+    fn new() -> (Self, mpsc::Receiver<Value>, mpsc::Receiver<Value>) {
         let (results, rx) = mpsc::channel(32);
+        let (video, video_rx) = mpsc::channel(2);
         (
             Self {
                 capture: Mutex::new(Capture::new()),
                 waiting: Mutex::default(),
                 results,
+                video,
+                video_gate: Mutex::default(),
             },
             rx,
+            video_rx,
         )
+    }
+    fn video(&self, b64: &str) -> Result<()> {
+        crate::voice::vision::validate_jpeg_b64(b64)?;
+        if !self.video_gate.lock().unwrap().allow(Instant::now()) {
+            return Ok(());
+        }
+        let frame = json!({
+            "event_type": "input.video.append",
+            "mime_type": "image/jpeg",
+            "data": b64,
+            "stream_id": "main",
+        });
+        let _ = self.video.try_send(frame);
+        Ok(())
     }
     fn reply(&self, data: &str) -> Result<()> {
         ensure!(data.len() <= 262144, "Tool response too large");
@@ -150,6 +191,7 @@ impl Pipe {
             "function_call" => {
                 let key = frame["call_id"]
                     .as_str()
+                    .or_else(|| frame["id"].as_str())
                     .filter(|s| !s.is_empty() && s.len() <= 160)
                     .context("Invalid tool id")?;
                 let name = frame["name"]
@@ -165,7 +207,8 @@ impl Pipe {
                 }
                 ensure!(pending.len() < 32, "Too many pending voice tools");
                 pending.insert(key.to_string(), name.to_string());
-                json!({"event_type":kind,"call_id":key,"name":name,"arguments":frame["arguments"]})
+                let arguments = normalize_function_args(frame);
+                json!({"event_type":kind,"call_id":key,"name":name,"arguments":arguments})
             }
             _ => return Ok(None),
         }))
@@ -243,6 +286,7 @@ struct Link {
     owner: Voice,
     session: String,
     replies: mpsc::Receiver<Value>,
+    video: mpsc::Receiver<Value>,
 }
 impl Link {
     fn signal(&self, event: Value) {
@@ -268,12 +312,16 @@ impl Link {
                 Some(result)=self.replies.recv(), if draining.is_none()=>{
                     send(ws,result).await?;
                 }
+                Some(frame)=self.video.recv(), if draining.is_none()=>{
+                    send(ws,frame).await?;
+                }
                 item=read(ws)=>{
                     let Some(event)=item? else{
                         ensure!(draining.is_some(),"Unexpected audio disconnect");
                         let next=timeout(Duration::from_secs(9),connect(&self.rt,&self.state)).await??;
                         *ws=next;
                         pipe.capture.lock().unwrap().queued.clear();
+                        while self.video.try_recv().is_ok() {}
                         draining=None;
                         self.signal(json!({"event_type":"interaction.connected"}));
                         continue
@@ -327,6 +375,9 @@ impl Voice {
         if kind == "duplex_result" {
             return pipe.reply(value);
         }
+        if kind == "duplex_video" {
+            return pipe.video(value);
+        }
         let result = pipe.capture.lock().unwrap().input(kind, value);
         result
     }
@@ -358,7 +409,7 @@ impl Voice {
             _=life.cancelled()=>bail!("Call was cancelled"),
             result=timeout(Duration::from_secs(9),connect(&rt,&interaction))=>result.context("Gemini audio timed out")?.map_err(|_|anyhow::anyhow!("Gemini audio connection failed"))?
         };
-        let (pipe, replies) = Pipe::new();
+        let (pipe, replies, video) = Pipe::new();
         interaction
             .pipe
             .set(pipe)
@@ -380,6 +431,7 @@ impl Voice {
             life,
             owner: self.clone(),
             replies,
+            video,
         };
         tokio::spawn(link.run(socket));
         ensure!(self.current(id), "Call was cancelled");
@@ -433,7 +485,7 @@ mod tests {
     }
     #[test]
     fn channel_only_accepts_one_scoped_reply_to_a_real_request() {
-        let (pipe, mut messages) = Pipe::new();
+        let (pipe, mut messages, _video) = Pipe::new();
         let offered = json!({"event_type":"function_call","name":"save_memory","call_id":"1","arguments":{"note":"safe"},"interaction_id":"opaque"});
         let reply = json!({"event_type":"function_result","name":"save_memory","call_id":"1","is_error":false,"result":{"saved":true},"input":"spurious"});
         assert!(pipe.reply(&reply.to_string()).is_err());
@@ -459,5 +511,56 @@ mod tests {
         let mut unsafe_call = offered;
         unsafe_call["name"] = json!("approve");
         assert!(pipe.public_event(&unsafe_call).is_err());
+
+        // Accept `args` alias, `id` fallback, and JSON-stringified object arguments.
+        let via_args = json!({
+            "event_type": "function_call",
+            "name": "run_desktop_task",
+            "id": "call-args",
+            "args": {"goal": "Close System Settings"}
+        });
+        let normalized = pipe.public_event(&via_args).unwrap().unwrap();
+        assert_eq!(normalized["call_id"], "call-args");
+        assert_eq!(normalized["arguments"], json!({"goal": "Close System Settings"}));
+
+        let via_json_str = json!({
+            "event_type": "function_call",
+            "name": "run_desktop_task",
+            "call_id": "call-str",
+            "arguments": "{\"goal\":\"Quit Notes\"}"
+        });
+        let parsed = pipe.public_event(&via_json_str).unwrap().unwrap();
+        assert_eq!(parsed["arguments"], json!({"goal": "Quit Notes"}));
+
+        let via_args_str = json!({
+            "event_type": "function_call",
+            "name": "save_memory",
+            "call_id": "call-args-str",
+            "args": "{\"fact\":\"tea\"}"
+        });
+        let parsed_args = pipe.public_event(&via_args_str).unwrap().unwrap();
+        assert_eq!(parsed_args["arguments"], json!({"fact": "tea"}));
+    }
+    #[test]
+    fn duplex_video_validates_jpeg_and_enforces_1fps_rate_and_size_cap() {
+        let (pipe, _messages, mut video) = Pipe::new();
+        let jpeg = STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9]);
+        pipe.video(&jpeg).unwrap();
+        let frame = video.try_recv().unwrap();
+        assert_eq!(frame["event_type"], "input.video.append");
+        assert_eq!(frame["mime_type"], "image/jpeg");
+        assert_eq!(frame["stream_id"], "main");
+        assert_eq!(frame["data"], jpeg);
+
+        // Immediate second frame is silently rate-capped at 1 FPS.
+        pipe.video(&jpeg).unwrap();
+        assert!(video.try_recv().is_err());
+
+        // Invalid or oversized payloads are rejected.
+        assert!(pipe.video("").is_err());
+        assert!(pipe.video("dGVzdA==").is_err());
+        let mut oversized = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        oversized.resize(50_000, 0xAB);
+        assert!(pipe.video(&STANDARD.encode(&oversized)).is_err());
     }
 }

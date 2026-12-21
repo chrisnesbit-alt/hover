@@ -169,11 +169,160 @@ fn toggle_tile(app: &AppHandle) {
     }
 }
 
+#[derive(Default)]
+struct OverlayState {
+    camera: bool,
+    screen: bool,
+    shielded: bool,
+    reason: String,
+    annotated: bool,
+    pinned: bool,
+    annotated_at: Option<std::time::Instant>,
+    takeover_until: Option<std::time::Instant>,
+}
+impl OverlayState {
+    fn vision_active(&self) -> bool {
+        self.camera || self.screen
+    }
+    fn keep_visible(&self) -> bool {
+        self.annotated
+            || self
+                .takeover_until
+                .is_some_and(|until| std::time::Instant::now() < until)
+    }
+    fn begin_annotation(&mut self) {
+        self.begin_annotation_mode(false);
+    }
+    fn begin_annotation_mode(&mut self, pinned: bool) {
+        self.annotated = true;
+        self.pinned = pinned;
+        self.annotated_at = Some(std::time::Instant::now());
+        self.takeover_until = None;
+    }
+    fn begin_target(&mut self) {
+        self.annotated = false;
+        self.pinned = false;
+        self.annotated_at = None;
+        self.takeover_until = None;
+    }
+    fn clear_annotation(&mut self) -> bool {
+        self.annotated = false;
+        self.pinned = false;
+        self.annotated_at = None;
+        self.keep_visible()
+    }
+    fn should_retire(&self, expected_id: u64, current_id: u64) -> bool {
+        expected_id == current_id && !self.keep_visible()
+    }
+}
+
+fn overlay_annotation_ttl(payload: &Value) -> Option<u64> {
+    if payload["persist"].as_bool() == Some(true)
+        || payload["ttl_ms"].as_u64() == Some(0)
+        || payload["ttl_ms"].as_f64().is_some_and(|v| v == 0.0)
+    {
+        return None;
+    }
+    Some(
+        payload["ttl_ms"]
+            .as_u64()
+            .unwrap_or(5500)
+            .clamp(1000, 30_000),
+    )
+}
+
+fn parse_vision_command(payload: &Value) -> Option<(&'static str, bool)> {
+    let source = match payload["source"].as_str()? {
+        "camera" => "camera",
+        "screen" => "screen",
+        _ => return None,
+    };
+    let enabled = payload["enabled"].as_bool()?;
+    Some((source, enabled))
+}
+
+#[derive(Default)]
+struct VoiceTranscriptBuffer {
+    session_id: String,
+    role: String,
+    text: String,
+}
+impl VoiceTranscriptBuffer {
+    fn take(&mut self) -> Option<(String, String, String)> {
+        if self.text.trim().is_empty() {
+            self.session_id.clear();
+            self.role.clear();
+            self.text.clear();
+            return None;
+        }
+        let session_id = std::mem::take(&mut self.session_id);
+        let role = std::mem::take(&mut self.role);
+        let text = std::mem::take(&mut self.text);
+        Some((session_id, role, text))
+    }
+    fn push(&mut self, session_id: &str, role: &str, chunk: &str) -> Option<(String, String, String)> {
+        let flushed = if !self.text.is_empty()
+            && (self.session_id != session_id || self.role != role)
+        {
+            self.take()
+        } else {
+            None
+        };
+        if self.text.is_empty() {
+            self.session_id = session_id.to_owned();
+            self.role = role.to_owned();
+        }
+        if self.text.len() < 4000 {
+            let remaining = 4000 - self.text.len();
+            if chunk.len() <= remaining {
+                self.text.push_str(chunk);
+            } else {
+                let mut end = remaining;
+                while end > 0 && !chunk.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.text.push_str(&chunk[..end]);
+            }
+        }
+        flushed
+    }
+}
+
+const DUPLEX_STALL_NOTICE: &str =
+    "Duplex seems stuck waiting — speak again or switch to Gemini 4 Live";
+
+fn should_notify_voice_diag(kind: &str, pre_ipc: Option<bool>) -> bool {
+    kind == "function_call_dropped" || (kind == "function_call_error" && pre_ipc != Some(false))
+}
+
+fn voice_diag_notice(
+    kind: &str,
+    name: &str,
+    detail: &str,
+    pre_ipc: Option<bool>,
+) -> Option<(String, bool)> {
+    if kind == "duplex_stall_detected" {
+        return Some((DUPLEX_STALL_NOTICE.to_owned(), false));
+    }
+    if should_notify_voice_diag(kind, pre_ipc) {
+        let label_name = if name.is_empty() { "Voice tool" } else { name };
+        let msg = if detail.is_empty() {
+            format!("{label_name} could not run on this call.")
+        } else {
+            format!("{label_name} could not run: {detail}")
+        };
+        return Some((msg, true));
+    }
+    None
+}
+
 struct Desktop {
     place: Mutex<WidgetPlace>,
     rt: Arc<Runtime>,
     voice: Voice,
     voice_workspace_widget: Mutex<Option<bool>>,
+    voice_transcript_buf: Mutex<VoiceTranscriptBuffer>,
+    overlay: Mutex<OverlayState>,
     connections: Connections,
     link: tokio::sync::Mutex<Option<bridge::Server>>,
     receipts: Mutex<HashMap<String, (String, oneshot::Sender<bool>)>>,
@@ -256,10 +405,12 @@ fn toggle(app: &AppHandle) {
 
 const BAR: (f64, f64) = (424., 52.);
 const PILL_HEIGHT: f64 = 72.;
+const COMPACT_MAX_WIDTH: u64 = 392;
+const COMPACT_MAX_HEIGHT: u64 = 260;
 fn widget_size(view: &str, content_width: Option<u64>) -> Result<(f64, f64)> {
     Ok(match view {
         "compact" => (
-            content_width.unwrap_or(184).clamp(100, 332) as f64,
+            content_width.unwrap_or(184).clamp(100, COMPACT_MAX_WIDTH) as f64,
             PILL_HEIGHT,
         ),
         "compose" => BAR,
@@ -274,7 +425,12 @@ fn widget_size(view: &str, content_width: Option<u64>) -> Result<(f64, f64)> {
 }
 
 fn widget_height(view: &str, base: f64, draft_height: Option<u64>, is_wayland: bool) -> f64 {
-    if view == "compose" {
+    if view == "compact" {
+        match draft_height {
+            Some(h) if h > 0 => h.clamp(PILL_HEIGHT as u64, COMPACT_MAX_HEIGHT) as f64,
+            _ => PILL_HEIGHT,
+        }
+    } else if view == "compose" {
         draft_height.unwrap_or(52).clamp(52, 208) as f64
     } else if view == "controls" && is_wayland {
         draft_height.unwrap_or(232).clamp(232, 520) as f64
@@ -539,6 +695,159 @@ fn send(app: &AppHandle, to: &str, kind: &str, payload: &Value) {
     let _ = app.emit_to(to, "desk", json!({"kind":kind,"payload":payload}));
 }
 static OVERLAY_ID: AtomicU64 = AtomicU64::new(0);
+fn expand_overlay(app: &AppHandle) {
+    if !OVERLAY {
+        return;
+    }
+    let Some(w) = app.get_webview_window("overlay") else {
+        return;
+    };
+    let _ = w.set_ignore_cursor_events(true);
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn rd_overlay_display(window: *mut std::ffi::c_void, display: u32);
+        }
+        if let Ok(ns) = w.ns_window() {
+            unsafe { rd_overlay_display(ns, 0) };
+            return;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let monitor = app
+            .cursor_position()
+            .ok()
+            .and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten())
+            .or_else(|| app.primary_monitor().ok().flatten())
+            .or_else(|| app.available_monitors().ok().and_then(|m| m.into_iter().next()));
+        if let Some(m) = monitor {
+            let area = m.work_area();
+            let _ = w.set_size(area.size);
+            let _ = w.set_position(area.position);
+        }
+    }
+    let _ = w.show();
+}
+fn hide_overlay(app: &AppHandle) {
+    if OVERLAY {
+        send(app, "overlay", "overlay_clear", &json!({}));
+    }
+    if let Some(w) = app.get_webview_window("overlay") {
+        let _ = w.hide();
+        let _ = w.set_size(LogicalSize::new(100., 82.));
+    }
+}
+fn prepare_overlay_for_target(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Desktop>() {
+        state.overlay.lock().unwrap().begin_target();
+    }
+    OVERLAY_ID.fetch_add(1, Ordering::SeqCst);
+    if OVERLAY {
+        send(app, "overlay", "overlay_clear", &json!({}));
+    }
+}
+fn apply_vision_state(app: &AppHandle, payload: &Value, notify_widget: bool) {
+    let merged = if let Some(state) = app.try_state::<Desktop>() {
+        let mut st = state.overlay.lock().unwrap();
+        if let Some(cam) = payload.get("camera").and_then(Value::as_bool) {
+            st.camera = cam;
+        }
+        if let Some(scr) = payload.get("screen").and_then(Value::as_bool) {
+            st.screen = scr;
+        }
+        if let Some(sh) = payload.get("shielded").and_then(Value::as_bool) {
+            st.shielded = sh;
+        } else if !st.screen {
+            st.shielded = false;
+        }
+        if let Some(r) = payload.get("reason").and_then(Value::as_str) {
+            st.reason = crate::model::short(r, 160);
+        } else if !st.shielded {
+            st.reason.clear();
+        }
+        let vision_active = st.vision_active();
+        let keep = st.keep_visible();
+        let out = json!({
+            "id": payload["id"].as_str().unwrap_or_default(),
+            "camera": st.camera,
+            "screen": st.screen,
+            "shielded": st.shielded,
+            "reason": st.reason,
+        });
+        drop(st);
+        if OVERLAY && !vision_active && !keep {
+            hide_overlay(app);
+        }
+        out
+    } else {
+        payload.clone()
+    };
+    send(app, "console", "vision_state", &merged);
+    if OVERLAY {
+        send(app, "overlay", "vision_state", &merged);
+    }
+    if notify_widget {
+        send(app, "widget", "vision_state", &merged);
+    }
+}
+fn clear_overlay_annotations(app: &AppHandle) {
+    let keep = if let Some(state) = app.try_state::<Desktop>() {
+        state.overlay.lock().unwrap().clear_annotation()
+    } else {
+        false
+    };
+    if OVERLAY {
+        if keep {
+            send(
+                app,
+                "overlay",
+                "overlay_clear",
+                &json!({"keep_takeover": true}),
+            );
+        } else {
+            OVERLAY_ID.fetch_add(1, Ordering::SeqCst);
+            hide_overlay(app);
+        }
+    }
+}
+fn emit_overlay_takeover(app: &AppHandle, reason: &str) {
+    if !OVERLAY {
+        return;
+    }
+    if let Some(state) = app.try_state::<Desktop>() {
+        let mut st = state.overlay.lock().unwrap();
+        st.annotated = false;
+        st.pinned = false;
+        st.annotated_at = None;
+        st.takeover_until = Some(std::time::Instant::now() + Duration::from_millis(1900));
+    }
+    expand_overlay(app);
+    send(app, "overlay", "overlay_clear", &json!({}));
+    send(
+        app,
+        "overlay",
+        "overlay_takeover",
+        &json!({"message": "You're in control", "reason": reason}),
+    );
+    let id = OVERLAY_ID.fetch_add(1, Ordering::SeqCst) + 1;
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1950)).await;
+        if OVERLAY_ID.load(Ordering::SeqCst) == id {
+            let keep = if let Some(d) = app.try_state::<Desktop>() {
+                let mut st = d.overlay.lock().unwrap();
+                st.takeover_until = None;
+                st.keep_visible()
+            } else {
+                false
+            };
+            if !keep {
+                hide_overlay(&app);
+            }
+        }
+    });
+}
 #[cfg(target_os = "macos")]
 static DISPLAY_PICKER_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
@@ -601,7 +910,108 @@ fn source_display_picker(app: &AppHandle, nonce: Option<&str>, reference: u32) {
     });
 }
 
+fn flush_voice_transcript(shell: &Desktop, interrupted: bool) {
+    let flushed = shell
+        .voice_transcript_buf
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some((session_id, role, text)) = flushed {
+        let redactor = shell.rt.secrets().redactor;
+        let service = shell.rt.preferences().voice;
+        shell.rt.store.log_voice(
+            &redactor,
+            &session_id,
+            &role,
+            "transcript",
+            &text,
+            json!({
+                "service": service,
+                "interrupted": interrupted,
+            }),
+        );
+    }
+}
+
+fn persist_voice_event(app: &AppHandle, kind: &str, payload: &Value) {
+    match kind {
+        "voice_state" if payload["active"] == false => {
+            if let Some(shell) = app.try_state::<Desktop>() {
+                flush_voice_transcript(&shell, false);
+            }
+        }
+        "halt" if payload["end_voice"] != false => {
+            if let Some(shell) = app.try_state::<Desktop>() {
+                flush_voice_transcript(&shell, false);
+            }
+        }
+        "voice" => match payload["type"].as_str() {
+            Some("text") => {
+                let Some(shell) = app.try_state::<Desktop>() else {
+                    return;
+                };
+                let text = payload["text"].as_str().unwrap_or("");
+                if text.is_empty() {
+                    return;
+                }
+                let session_id = payload["id"].as_str().unwrap_or("");
+                let role = if payload["role"] == "user" {
+                    "user"
+                } else {
+                    "agent"
+                };
+                let segment = payload["segmentId"].as_str().filter(|s| s.len() <= 180);
+                let final_flag = payload.get("final").and_then(Value::as_bool);
+                if final_flag == Some(true) {
+                    flush_voice_transcript(&shell, false);
+                    if !text.trim().is_empty() {
+                        let redactor = shell.rt.secrets().redactor;
+                        let service = shell.rt.preferences().voice;
+                        shell.rt.store.log_voice(
+                            &redactor,
+                            session_id,
+                            role,
+                            "transcript",
+                            text,
+                            json!({
+                                "segmentId": segment,
+                                "service": service,
+                            }),
+                        );
+                    }
+                } else if final_flag.is_none() && segment.is_none() {
+                    let flushed = shell
+                        .voice_transcript_buf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(session_id, role, text);
+                    if let Some((prev_session, prev_role, prev_text)) = flushed {
+                        let redactor = shell.rt.secrets().redactor;
+                        let service = shell.rt.preferences().voice;
+                        shell.rt.store.log_voice(
+                            &redactor,
+                            &prev_session,
+                            &prev_role,
+                            "transcript",
+                            &prev_text,
+                            json!({ "service": service }),
+                        );
+                    }
+                }
+            }
+            Some("turn" | "interrupt") => {
+                if let Some(shell) = app.try_state::<Desktop>() {
+                    flush_voice_transcript(&shell, payload["type"] == "interrupt");
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
 fn display_event(app: &AppHandle, kind: &str, payload: Value) {
+    persist_voice_event(app, kind, &payload);
     match kind {
         #[cfg(target_os = "macos")]
         "source_display_picker" => {
@@ -612,9 +1022,71 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
             );
             return;
         }
-        #[cfg(target_os = "macos")]
         "voice_state" if payload["active"] == false => {
+            #[cfg(target_os = "macos")]
             source_display_picker(app, None, 0);
+            clear_overlay_annotations(app);
+            apply_vision_state(
+                app,
+                &json!({
+                    "id": payload["id"].as_str().unwrap_or_default(),
+                    "camera": false,
+                    "screen": false,
+                    "shielded": false,
+                    "reason": "",
+                }),
+                false,
+            );
+        }
+        "vision_frame" => {
+            send(app, "widget", kind, &payload);
+            return;
+        }
+        "vision_command" => {
+            if let Some((source, enabled)) = parse_vision_command(&payload) {
+                send(
+                    app,
+                    "widget",
+                    "vision_command",
+                    &json!({ "source": source, "enabled": enabled }),
+                );
+            }
+            return;
+        }
+        "vision_state" => {
+            apply_vision_state(app, &payload, true);
+            return;
+        }
+        "overlay_clear" => {
+            clear_overlay_annotations(app);
+            return;
+        }
+        "overlay_annotate" if OVERLAY => {
+            let ttl = overlay_annotation_ttl(&payload);
+            let pinned = ttl.is_none();
+            if let Some(state) = app.try_state::<Desktop>() {
+                state.overlay.lock().unwrap().begin_annotation_mode(pinned);
+            }
+            expand_overlay(app);
+            send(app, "overlay", "overlay_annotate", &payload);
+            let id = OVERLAY_ID.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(ttl_ms) = ttl {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(ttl_ms + 450)).await;
+                    if OVERLAY_ID.load(Ordering::SeqCst) == id {
+                        let keep = if let Some(d) = app.try_state::<Desktop>() {
+                            d.overlay.lock().unwrap().clear_annotation()
+                        } else {
+                            false
+                        };
+                        if !keep {
+                            hide_overlay(&app);
+                        }
+                    }
+                });
+            }
+            return;
         }
 
         "settings" => {
@@ -674,7 +1146,7 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                 source_display_picker(app, None, 0);
             }
             hide(app, "confirm");
-            hide(app, "overlay");
+            clear_overlay_annotations(app);
         }
         "voice_asset" => {
             send(app, "widget", kind, &payload);
@@ -721,10 +1193,11 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
         }
         "label" if OVERLAY => {
             if let Some(w) = app.get_webview_window("overlay") {
+                prepare_overlay_for_target(app);
                 let _ = w.set_size(LogicalSize::new(380., 74.));
                 let _ = w.center();
-                let _ = w.show();
                 send(app, "overlay", kind, &payload);
+                let _ = w.show();
                 retire_overlay(app, 3500);
             }
         }
@@ -738,6 +1211,7 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                     if matches!(phase, "target" | "review" | "preview") {
                         let _ = uncover(app, rect);
                     }
+                    prepare_overlay_for_target(app);
                     if position(app, &w, rect, false).is_ok() {
                         send(app, "overlay", "focus_target", &payload);
                         let _ = w.show();
@@ -749,6 +1223,8 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                                 _ => 850,
                             },
                         );
+                    } else {
+                        hide_overlay(app);
                     }
                 }
             }
@@ -797,8 +1273,12 @@ fn retire_overlay(app: &AppHandle, ms: u64) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(ms)).await;
-        if OVERLAY_ID.load(Ordering::SeqCst) == id {
-            hide(&app, "overlay")
+        let current_id = OVERLAY_ID.load(Ordering::SeqCst);
+        let should_hide = app.try_state::<Desktop>().map_or(current_id == id, |d| {
+            d.overlay.lock().unwrap().should_retire(id, current_id)
+        });
+        if should_hide {
+            hide_overlay(&app);
         }
     });
 }
@@ -808,6 +1288,61 @@ fn running_bundle() -> Option<std::path::PathBuf> {
     let bundle = executable.ancestors().nth(3)?;
     (bundle.extension()? == "app" && executable.ends_with("Contents/MacOS/reflexdesk"))
         .then(|| bundle.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn media_status_name(code: i32) -> &'static str {
+    match code {
+        1 => "restricted",
+        2 => "denied",
+        3 => "authorized",
+        _ => "not_determined",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn permission_privacy_section(kind: &str) -> Result<&'static str> {
+    Ok(match kind {
+        "capture" | "screen" | "screen_recording" => "ScreenCapture",
+        "accessibility" => "Accessibility",
+        "monitor" | "input" | "input_monitoring" => "ListenEvent",
+        "microphone" => "Microphone",
+        "camera" => "Camera",
+        _ => bail!("Unknown permission"),
+    })
+}
+
+fn permissions_payload(rt: &Runtime) -> Value {
+    let mut perms = rt.device.permissions();
+    if !perms.monitor && (perms.accessibility || perms.monitor_allowed) {
+        let _ = rt.device.monitor(rt.lock.clone());
+        perms = rt.device.permissions();
+    }
+    let mut v = json!(perms);
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn rd_media_auth_status(kind: i32) -> i32;
+        }
+        v["can_reveal"] = json!(running_bundle().is_some());
+        v["microphone_status"] = json!(media_status_name(unsafe { rd_media_auth_status(4) }));
+        v["camera_status"] = json!(media_status_name(unsafe { rd_media_auth_status(5) }));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        v["can_reveal"] = json!(false);
+        v["microphone_status"] = json!(if perms.microphone {
+            "authorized"
+        } else {
+            "not_determined"
+        });
+        v["camera_status"] = json!(if perms.camera {
+            "authorized"
+        } else {
+            "not_determined"
+        });
+    }
+    v
 }
 
 fn arg<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
@@ -1016,7 +1551,8 @@ impl Desktop {
                 return Ok(json!({"acked":true}));
             }
             "snapshot" => {
-                if !rt.device.permissions().monitor {
+                let perms = rt.device.permissions();
+                if !perms.monitor && (perms.accessibility || perms.monitor_allowed) {
                     let _ = rt.device.monitor(rt.lock.clone());
                 }
                 let mut v = rt.snapshot();
@@ -1063,28 +1599,86 @@ impl Desktop {
                 show(app, "widget", true);
             }
             "resize_widget" if label == "widget" => {
-                let height = data["height"].as_u64();
-                if height.is_none() || rt.lock.state() == "idle" {
-                    resize_widget(
-                        app,
-                        arg(&data, "view")?,
-                        data["width"].as_u64(),
-                        height,
-                        false,
-                    )?;
+                let view = arg(&data, "view")?;
+                let dim = |field: &str| {
+                    data[field].as_u64().or_else(|| {
+                        data[field]
+                            .as_f64()
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .map(|v| v.round() as u64)
+                    })
+                };
+                let height = dim("height");
+                if height.is_none() || rt.lock.state() == "idle" || view == "compact" {
+                    resize_widget(app, view, dim("width"), height, false)?;
                 }
             }
-            "permission" => rt.device.permissions_page(arg(&data, "kind")?)?,
+            "permissions" => return Ok(permissions_payload(rt)),
+            "permission" | "request_permission" => {
+                rt.device.permissions_page(arg(&data, "kind")?)?;
+            }
+            "open_permissions" => {
+                let kind = arg(&data, "kind")?;
+                #[cfg(target_os = "macos")]
+                {
+                    let section = permission_privacy_section(kind)?;
+                    extern "C" {
+                        fn rd_open_permissions_pane(section: *const std::ffi::c_char) -> bool;
+                    }
+                    let opened = std::ffi::CString::new(section)
+                        .ok()
+                        .is_some_and(|s| unsafe { rd_open_permissions_pane(s.as_ptr()) });
+                    if !opened {
+                        let url = format!(
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_{section}"
+                        );
+                        if let Ok(mut child) =
+                            std::process::Command::new("/usr/bin/open").arg(url).spawn()
+                        {
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                            });
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    rt.device.permissions_page(kind)?;
+                }
+            }
+            "open_permissions_wizard" => {
+                show(app, "console", true);
+                let step = data["step"].as_str();
+                send(
+                    app,
+                    "console",
+                    "navigate",
+                    &json!({
+                        "tab": "connections",
+                        "panel": "permissions_wizard",
+                        "step": step,
+                    }),
+                );
+            }
             #[cfg(target_os = "macos")]
             "reveal_app" => {
                 // Never accept a filesystem path from a webview.
                 let bundle =
                     running_bundle().context("Launch the installed copy of Hover first.")?;
-                let status = std::process::Command::new("/usr/bin/open")
-                    .arg("-R")
-                    .arg(bundle)
-                    .status()?;
-                ensure!(status.success(), "Could not reveal Hover in Finder.");
+                extern "C" {
+                    fn rd_reveal_path(path: *const std::ffi::c_char) -> bool;
+                }
+                let revealed = bundle
+                    .to_str()
+                    .and_then(|p| std::ffi::CString::new(p).ok())
+                    .is_some_and(|c| unsafe { rd_reveal_path(c.as_ptr()) });
+                if !revealed {
+                    let status = std::process::Command::new("/usr/bin/open")
+                        .arg("-R")
+                        .arg(bundle)
+                        .status()?;
+                    ensure!(status.success(), "Could not reveal Hover in Finder.");
+                }
             }
             // Both the widget and the session answer can reopen an existing result.
             // Reuse the local decoder without asking an image provider for a new one.
@@ -1194,7 +1788,11 @@ impl Desktop {
                         app,
                         "console",
                         "navigate",
-                        &json!({"tab":data["tab"],"panel":data["panel"]}),
+                        &json!({
+                            "tab": data["tab"],
+                            "panel": data["panel"],
+                            "step": data["step"],
+                        }),
                     );
                 }
             }
@@ -1323,27 +1921,100 @@ impl Desktop {
                 }
             }
             "voice_transcript" if label == "widget" => {
-                if self.voice.current(arg(&data, "id")?)
+                let id = arg(&data, "id")?;
+                if self.voice.current(id)
                     && matches!(rt.preferences().voice, Speech::Fish | Speech::Duplex)
                 {
-                    let text = rt
-                        .secrets()
-                        .redactor
+                    let redactor = rt.secrets().redactor;
+                    let text = redactor
                         .display(&crate::model::short(arg(&data, "text")?, 4000));
-                    if data["role"] == "user"
-                        && data["final"] == true
+                    let role = if data["role"] == "user" {
+                        "user"
+                    } else {
+                        "agent"
+                    };
+                    let is_final = data["final"] != false;
+                    let segment = data["segmentId"].as_str().filter(|s| s.len() <= 180);
+                    if role == "user"
+                        && is_final
                         && rt.preferences().voice == Speech::Fish
                     {
                         request_fish_voice(app, &data["id"], &json!(&text), None);
+                    }
+                    if is_final && !text.trim().is_empty() {
+                        rt.store.log_voice(
+                            &redactor,
+                            id,
+                            role,
+                            "transcript",
+                            &text,
+                            json!({
+                                "segmentId": segment,
+                                "service": rt.preferences().voice,
+                            }),
+                        );
                     }
                     send(
                         app,
                         "console",
                         "voice",
-                        &json!({"type":"text","id":data["id"],"role":if data["role"]=="user"{"user"}else{"agent"},"text":text,
-                        "segmentId":data["segmentId"].as_str().filter(|s| s.len()<=180),
-                        "final":data["final"]!=false}),
+                        &json!({"type":"text","id":data["id"],"role":role,"text":text,
+                        "segmentId":segment,
+                        "final":is_final}),
                     );
+                }
+            }
+            "voice_diag" if label == "widget" => {
+                let id = data["id"].as_str().unwrap_or("");
+                if !id.is_empty() && self.voice.current(id) {
+                    let raw_kind = crate::model::short(
+                        data["kind"].as_str().unwrap_or("diag").trim(),
+                        64,
+                    );
+                    let kind_str = match raw_kind.as_str() {
+                        "function_call_received"
+                        | "function_call_dropped"
+                        | "function_call_error"
+                        | "server_error"
+                        | "event_dropped"
+                        | "duplex_stall_detected" => raw_kind.as_str(),
+                        _ => "diag",
+                    };
+                    let redactor = rt.secrets().redactor;
+                    let name =
+                        crate::model::short(data["name"].as_str().unwrap_or("").trim(), 80);
+                    let call_id =
+                        crate::model::short(data["callId"].as_str().unwrap_or("").trim(), 160);
+                    let detail = redactor.display(&crate::model::short(
+                        data["detail"].as_str().unwrap_or("").trim(),
+                        500,
+                    ));
+                    let pre_ipc = data["preIpc"].as_bool();
+                    let summary = if !detail.is_empty() {
+                        detail.clone()
+                    } else if !name.is_empty() {
+                        name.clone()
+                    } else {
+                        kind_str.to_owned()
+                    };
+                    rt.store.log_voice(
+                        &redactor,
+                        id,
+                        "diag",
+                        kind_str,
+                        &summary,
+                        json!({
+                            "name": name,
+                            "callId": call_id,
+                            "preIpc": pre_ipc,
+                            "service": rt.preferences().voice,
+                        }),
+                    );
+                    if let Some((msg, error)) =
+                        voice_diag_notice(kind_str, &name, &detail, pre_ipc)
+                    {
+                        rt.event("notice", json!({"message": msg, "error": error}));
+                    }
                 }
             }
             "voice_toggle" if label == "console" => {
@@ -1438,6 +2109,7 @@ impl Desktop {
                     .await;
             }
             "voice_input" if label == "widget" => {
+                // Passes audio, end, text, video, and duplex_video to the active voice session.
                 let k = arg(&data, "kind")?;
                 let value = arg(&data, "value")?;
                 if k == "text" {
@@ -1447,6 +2119,65 @@ impl Desktop {
                     );
                 }
                 self.voice.input(arg(&data, "id")?, k, value)?;
+            }
+            "vision_screen" => {
+                let id = arg(&data, "id")?;
+                let enabled = data["enabled"] == true;
+                self.voice.set_screen_vision(rt.clone(), id, enabled)?;
+            }
+            "vision_status" => {
+                let payload = json!({
+                    "id": data["id"].as_str().unwrap_or_default(),
+                    "camera": data["camera"] == true,
+                    "screen": data["screen"] == true,
+                    "shielded": data["shielded"] == true,
+                    "reason": crate::model::short(data["reason"].as_str().unwrap_or_default(), 160),
+                });
+                apply_vision_state(app, &payload, false);
+            }
+            "vision_toggle" if label == "console" => {
+                let source = arg(&data, "source")?;
+                ensure!(
+                    matches!(source, "camera" | "screen" | "stop"),
+                    "Unknown vision source"
+                );
+                send(app, "widget", "vision_toggle", &json!({"source": source}));
+            }
+            "vision_preview" if label == "widget" => {
+                let id = data["id"].as_str().unwrap_or_default();
+                let jpeg = data["jpeg"].as_str().unwrap_or_default();
+                let camera = data["camera"] == true;
+                let screen = data["screen"] == true;
+                let shielded = data["shielded"] == true;
+                let reason = crate::model::short(data["reason"].as_str().unwrap_or_default(), 160);
+                let clearing = jpeg.is_empty() && !camera && !screen;
+                ensure!(jpeg.len() <= 128_000, "Preview frame too large");
+                let allowed = if clearing {
+                    true
+                } else {
+                    !id.is_empty() && self.voice.current(id)
+                };
+                let console_visible = app
+                    .get_webview_window("console")
+                    .is_some_and(|w| w.is_visible().unwrap_or(false));
+                if allowed && (console_visible || jpeg.is_empty()) {
+                    send(
+                        app,
+                        "console",
+                        "vision_preview",
+                        &json!({
+                            "id": id,
+                            "jpeg": if shielded { "" } else { jpeg },
+                            "camera": camera,
+                            "screen": screen,
+                            "shielded": shielded,
+                            "reason": reason,
+                        }),
+                    );
+                }
+            }
+            "overlay_clear" => {
+                clear_overlay_annotations(app);
             }
             "voice_tool" if label == "widget" => {
                 ensure!(
@@ -1467,6 +2198,11 @@ impl Desktop {
             _ if label != "console" => bail!("Open the console for this control"),
             "ui_ack" => rt.ui.ack(arg(&data, "reqId")?, data["acked"] == true)?,
             "history" => return Ok(json!(rt.store.history()?)),
+            "voice_history" => {
+                let limit = data["limit"].as_u64().unwrap_or(120).clamp(1, 500) as usize;
+                return Ok(json!(rt.store.voice_history(limit)?));
+            }
+            "clear_voice_history" => rt.store.clear_voice_history()?,
             "clear" => rt.store.clear_journal()?,
             "prefs" | "key" | "local_key" | "reload_keys" | "auth_status" | "login"
             | "login_state" | "login_control" | "setup_guide" | "list_models" | "test_provider" => {
@@ -1729,18 +2465,35 @@ fn internal(u: &tauri::Url) -> bool {
         ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
     ) && u.port().is_none()
 }
+fn protect_window_capture(id: &str, protect_all: bool, allow_capture: bool) -> bool {
+    protect_all || (id == "confirm" && !allow_capture)
+}
 fn windows(app: &AppHandle) -> Result<()> {
-    let protect_capture = !settings::env_flag("HOVER_ALLOW_CAPTURE");
+    let protect_all = settings::env_flag("HOVER_PROTECT_CAPTURE");
+    let allow_capture = settings::env_flag("HOVER_ALLOW_CAPTURE");
     let main = WebviewWindowBuilder::new(app, "console", WebviewUrl::App("index.html".into()))
         .title("Hover")
         .inner_size(1220., 806.)
         .min_inner_size(940., 660.)
         .center()
         .on_navigation(internal)
+        .on_permission_request(|view, kind| {
+            let local = view.url().ok().as_ref().is_some_and(internal);
+            if local
+                && matches!(
+                    kind,
+                    PermissionKind::Microphone | PermissionKind::Camera | PermissionKind::Autoplay
+                )
+            {
+                PermissionResponse::Allow
+            } else {
+                PermissionResponse::Default
+            }
+        })
         .visible(false)
         .background_color(tauri::webview::Color(249, 251, 254, 255))
         .build()?;
-    if protect_capture {
+    if protect_window_capture("console", protect_all, allow_capture) {
         let _ = main.set_content_protected(true);
     }
     for (id, w, h) in [
@@ -1765,13 +2518,16 @@ fn windows(app: &AppHandle) -> Result<()> {
         .focused(false)
         .visible(false)
         .inner_size(w, h)
-        .content_protected(protect_capture)
+        .content_protected(protect_window_capture(id, protect_all, allow_capture))
         .on_navigation(internal)
         .on_permission_request(|view, kind| {
             let local = view.url().ok().as_ref().is_some_and(internal);
             if view.label() == "widget"
                 && local
-                && matches!(kind, PermissionKind::Microphone | PermissionKind::Autoplay)
+                && matches!(
+                    kind,
+                    PermissionKind::Microphone | PermissionKind::Camera | PermissionKind::Autoplay
+                )
             {
                 PermissionResponse::Allow
             } else {
@@ -1862,6 +2618,8 @@ fn startup(app: &AppHandle) -> Result<()> {
         setup: Default::default(),
         fish_voice_change: Default::default(),
         voice_workspace_widget: Default::default(),
+        voice_transcript_buf: Default::default(),
+        overlay: Default::default(),
     });
     // Apply the interactive default before any webview reads its first snapshot.
     if std::env::var_os("REFLEXDESK_START_DRY_RUN").is_none() {
@@ -1873,7 +2631,7 @@ fn startup(app: &AppHandle) -> Result<()> {
     {
         extern "C" {
             fn rd_track_widget(window: *mut std::ffi::c_void);
-            fn rd_track_overlay(window: *mut std::ffi::c_void);
+            fn rd_track_overlay(window: *mut std::ffi::c_void, protect_capture: bool);
         }
         let widget = app
             .get_webview_window("widget")
@@ -1881,7 +2639,12 @@ fn startup(app: &AppHandle) -> Result<()> {
         unsafe { rd_track_widget(widget.ns_window()?) };
         if let Some(overlay) = app.get_webview_window("overlay") {
             if let Ok(ns) = overlay.ns_window() {
-                unsafe { rd_track_overlay(ns) };
+                let protect_overlay = protect_window_capture(
+                    "overlay",
+                    settings::env_flag("HOVER_PROTECT_CAPTURE"),
+                    settings::env_flag("HOVER_ALLOW_CAPTURE"),
+                );
+                unsafe { rd_track_overlay(ns, protect_overlay) };
             }
         }
     }
@@ -1938,17 +2701,53 @@ fn startup(app: &AppHandle) -> Result<()> {
         let mut was_widget_active = true;
         let mut permissions = device.permissions();
         let mut palette = crate::theme::omarchy_stamp(rt.preferences().theme);
+        let (mut last_phys, mut last_esc) = crate::platform::physical_input_counts();
         loop {
             let epoch = rt.lock.emergencies();
             if epoch != stopped {
                 stopped = epoch;
+                let had_activity = previous != "idle"
+                    || voice.busy()
+                    || handle
+                        .try_state::<Desktop>()
+                        .is_some_and(|d| d.overlay.lock().unwrap().annotated);
                 voice.close();
                 rt.stop();
+                if had_activity {
+                    emit_overlay_takeover(&handle, "escape");
+                }
             }
             let state = rt.lock.state();
             if state != previous {
+                if previous == "running" && state == "paused" {
+                    emit_overlay_takeover(&handle, "mouse");
+                }
                 display_event(&handle, "state", json!({"state":state}));
                 previous = state;
+            }
+            let (phys, esc) = crate::platform::physical_input_counts();
+            let annotated_for = handle
+                .try_state::<Desktop>()
+                .and_then(|d| {
+                    let st = d.overlay.lock().unwrap();
+                    st.annotated
+                        .then_some(st.annotated_at.map(|at| at.elapsed()))
+                        .flatten()
+                });
+            if let Some(elapsed) = annotated_for {
+                if elapsed >= Duration::from_millis(600) {
+                    if esc > last_esc {
+                        emit_overlay_takeover(&handle, "escape");
+                    } else if phys >= last_phys.saturating_add(4) {
+                        emit_overlay_takeover(&handle, "mouse");
+                    }
+                } else {
+                    last_phys = phys;
+                    last_esc = esc;
+                }
+            } else {
+                last_phys = phys;
+                last_esc = esc;
             }
             if last_reconcile.elapsed() >= Duration::from_millis(1600) {
                 last_reconcile = std::time::Instant::now();
@@ -1978,7 +2777,7 @@ fn startup(app: &AppHandle) -> Result<()> {
                     }
                 }
                 let mut next = device.permissions();
-                if !next.monitor {
+                if !next.monitor && (next.accessibility || next.monitor_allowed) {
                     let _ = device.monitor(rt.lock.clone());
                     next = device.permissions();
                 }
@@ -1989,9 +2788,14 @@ fn startup(app: &AppHandle) -> Result<()> {
                     display_event(&handle, "settings", rt.snapshot());
                 }
             }
-            let wait = Duration::from_millis(1600)
-                .saturating_sub(last_reconcile.elapsed())
-                .max(Duration::from_millis(50));
+            let reconcile_rem =
+                Duration::from_millis(1600).saturating_sub(last_reconcile.elapsed());
+            let wait = if annotated_for.is_some() {
+                reconcile_rem.min(Duration::from_millis(120))
+            } else {
+                reconcile_rem
+            }
+            .max(Duration::from_millis(50));
             seq = rt.lock.wait_change(seq, wait);
         }
     });
@@ -2244,6 +3048,273 @@ mod profile_tests {
         assert_eq!(
             super::widget_height("expanded", 368., Some(480), true),
             368.
+        );
+    }
+
+    #[test]
+    fn compact_widget_supports_pip_sizing() {
+        assert_eq!(super::widget_height("compact", 72., None, false), 72.);
+        assert_eq!(super::widget_height("compact", 72., Some(0), false), 72.);
+        assert_eq!(super::widget_height("compact", 72., Some(48), false), 72.);
+        assert_eq!(super::widget_height("compact", 72., Some(224), false), 224.);
+        assert_eq!(super::widget_height("compact", 72., Some(260), true), 260.);
+        assert_eq!(super::widget_height("compact", 72., Some(400), false), 260.);
+        assert_eq!(super::widget_size("compact", None).unwrap(), (184., 72.));
+        assert_eq!(super::widget_size("compact", Some(60)).unwrap(), (100., 72.));
+        assert_eq!(super::widget_size("compact", Some(268)).unwrap(), (268., 72.));
+        assert_eq!(super::widget_size("compact", Some(392)).unwrap(), (392., 72.));
+        assert_eq!(super::widget_size("compact", Some(500)).unwrap(), (392., 72.));
+    }
+
+    #[test]
+    fn overlay_stays_hidden_for_vision_only_and_shows_for_annotations() {
+        let mut st = super::OverlayState::default();
+        assert!(!st.keep_visible());
+        st.camera = true;
+        st.screen = true;
+        assert!(st.vision_active());
+        assert!(!st.keep_visible());
+        st.annotated = true;
+        assert!(st.keep_visible());
+        st.annotated = false;
+        assert!(!st.keep_visible());
+        st.takeover_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        assert!(st.keep_visible());
+        st.takeover_until = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(!st.keep_visible());
+    }
+
+    #[test]
+    fn target_reticle_clears_annotation_state_and_allows_clean_retire() {
+        let mut st = super::OverlayState::default();
+        st.camera = true;
+        st.screen = true;
+
+        // Skydive annotation activates full-screen overlay state.
+        st.begin_annotation();
+        assert!(st.annotated);
+        assert!(st.annotated_at.is_some());
+        assert!(st.keep_visible());
+        let annotation_id = 10;
+        assert!(!st.should_retire(annotation_id, annotation_id));
+
+        // Even if a takeover toast was active, switching to a click-target reticle
+        // clears annotated + takeover state and invalidates earlier TTL timers.
+        st.takeover_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        st.begin_target();
+        assert!(!st.annotated);
+        assert!(st.annotated_at.is_none());
+        assert!(st.takeover_until.is_none());
+        assert!(!st.keep_visible());
+
+        // Stale annotation timer cannot retire a newer reticle generation, while
+        // the reticle's own retire_overlay generation retires cleanly.
+        let reticle_id = annotation_id + 2;
+        assert!(!st.should_retire(annotation_id, reticle_id));
+        assert!(st.should_retire(reticle_id, reticle_id));
+
+        // Subsequent Skydive annotation sets annotated state again cleanly.
+        st.begin_annotation();
+        assert!(st.annotated);
+        assert!(st.keep_visible());
+        assert!(!st.should_retire(reticle_id, reticle_id + 1));
+        assert!(!st.clear_annotation());
+        assert!(!st.annotated);
+        assert!(st.annotated_at.is_none());
+        assert!(st.should_retire(reticle_id + 1, reticle_id + 1));
+    }
+
+    #[test]
+    fn content_protection_defaults_to_confirm_only() {
+        assert!(!super::protect_window_capture("console", false, false));
+        assert!(!super::protect_window_capture("widget", false, false));
+        assert!(!super::protect_window_capture("overlay", false, false));
+        assert!(super::protect_window_capture("confirm", false, false));
+
+        assert!(super::protect_window_capture("console", true, false));
+        assert!(super::protect_window_capture("widget", true, false));
+        assert!(super::protect_window_capture("overlay", true, false));
+        assert!(super::protect_window_capture("confirm", true, false));
+
+        assert!(!super::protect_window_capture("confirm", false, true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn permission_helpers_cover_all_five_mac_panes_and_media_states() {
+        assert_eq!(super::media_status_name(0), "not_determined");
+        assert_eq!(super::media_status_name(1), "restricted");
+        assert_eq!(super::media_status_name(2), "denied");
+        assert_eq!(super::media_status_name(3), "authorized");
+        assert_eq!(super::media_status_name(99), "not_determined");
+
+        assert_eq!(
+            super::permission_privacy_section("accessibility").unwrap(),
+            "Accessibility"
+        );
+        assert_eq!(
+            super::permission_privacy_section("monitor").unwrap(),
+            "ListenEvent"
+        );
+        assert_eq!(
+            super::permission_privacy_section("input").unwrap(),
+            "ListenEvent"
+        );
+        assert_eq!(
+            super::permission_privacy_section("capture").unwrap(),
+            "ScreenCapture"
+        );
+        assert_eq!(
+            super::permission_privacy_section("microphone").unwrap(),
+            "Microphone"
+        );
+        assert_eq!(
+            super::permission_privacy_section("camera").unwrap(),
+            "Camera"
+        );
+        assert!(super::permission_privacy_section("bogus").is_err());
+    }
+
+    #[test]
+    fn voice_transcript_buffer_merges_streaming_chunks_and_flushes_on_speaker_switch() {
+        let mut buf = super::VoiceTranscriptBuffer::default();
+        assert_eq!(buf.push("s1", "user", "Close "), None);
+        assert_eq!(buf.push("s1", "user", "System Settings"), None);
+        let flushed = buf.push("s1", "agent", "Closing it now.");
+        assert_eq!(
+            flushed,
+            Some((
+                "s1".to_string(),
+                "user".to_string(),
+                "Close System Settings".to_string()
+            ))
+        );
+        assert_eq!(
+            buf.take(),
+            Some((
+                "s1".to_string(),
+                "agent".to_string(),
+                "Closing it now.".to_string()
+            ))
+        );
+        assert_eq!(buf.take(), None);
+    }
+
+    #[test]
+    fn voice_diag_notifies_only_for_dropped_or_pre_ipc_tool_failures() {
+        assert!(super::should_notify_voice_diag("function_call_dropped", None));
+        assert!(super::should_notify_voice_diag("function_call_error", Some(true)));
+        assert!(super::should_notify_voice_diag("function_call_error", None));
+        assert!(!super::should_notify_voice_diag("function_call_error", Some(false)));
+        assert!(!super::should_notify_voice_diag("function_call_received", None));
+        assert!(!super::should_notify_voice_diag("server_error", None));
+        assert!(!super::should_notify_voice_diag("duplex_stall_detected", None));
+
+        assert_eq!(
+            super::voice_diag_notice("duplex_stall_detected", "", "3 idle fillers", None),
+            Some((super::DUPLEX_STALL_NOTICE.to_owned(), false))
+        );
+        assert_eq!(
+            super::voice_diag_notice("function_call_received", "skydive_act", "", None),
+            None
+        );
+        assert_eq!(
+            super::voice_diag_notice("function_call_dropped", "skydive_act", "late", None),
+            Some(("skydive_act could not run: late".to_owned(), true))
+        );
+    }
+
+    #[test]
+    fn pinned_overlay_annotations_skip_ttl_and_clear_cleanly() {
+        use serde_json::json;
+
+        // Pinned payloads (persist: true or ttl_ms: 0) return None so no auto-hide timer runs.
+        assert_eq!(
+            super::overlay_annotation_ttl(&json!({"x": 0.5, "y": 0.5, "persist": true})),
+            None
+        );
+        assert_eq!(
+            super::overlay_annotation_ttl(
+                &json!({"x": 0.5, "y": 0.5, "persist": true, "ttl_ms": 5500})
+            ),
+            None
+        );
+        assert_eq!(
+            super::overlay_annotation_ttl(&json!({"x": 0.5, "y": 0.5, "ttl_ms": 0})),
+            None
+        );
+        assert_eq!(
+            super::overlay_annotation_ttl(&json!({"x": 0.5, "y": 0.5, "ttl_ms": 0.0})),
+            None
+        );
+
+        // Non-pinned payloads default to 5500ms and clamp to 1000..=30_000ms.
+        assert_eq!(
+            super::overlay_annotation_ttl(&json!({"x": 0.5, "y": 0.5, "persist": false})),
+            Some(5500)
+        );
+        assert_eq!(
+            super::overlay_annotation_ttl(&json!({"x": 0.5, "y": 0.5, "ttl_ms": 200})),
+            Some(1000)
+        );
+        assert_eq!(
+            super::overlay_annotation_ttl(&json!({"x": 0.5, "y": 0.5, "ttl_ms": 99_000})),
+            Some(30_000)
+        );
+
+        // Lifecycle: pinned state stays visible until cleared or replaced by a target reticle.
+        let mut st = super::OverlayState::default();
+        st.begin_annotation_mode(true);
+        assert!(st.annotated);
+        assert!(st.pinned);
+        assert!(st.keep_visible());
+        assert!(!st.should_retire(5, 5));
+
+        assert!(!st.clear_annotation());
+        assert!(!st.annotated);
+        assert!(!st.pinned);
+        assert!(!st.keep_visible());
+        assert!(st.should_retire(6, 6));
+
+        st.begin_annotation_mode(true);
+        assert!(st.pinned);
+        st.begin_target();
+        assert!(!st.annotated);
+        assert!(!st.pinned);
+        assert!(!st.keep_visible());
+    }
+
+    #[test]
+    fn vision_command_parser_validates_sources_and_enabled_flags() {
+        use serde_json::json;
+
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "camera", "enabled": true})),
+            Some(("camera", true))
+        );
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "camera", "enabled": false})),
+            Some(("camera", false))
+        );
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "screen", "enabled": true})),
+            Some(("screen", true))
+        );
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "screen", "enabled": false})),
+            Some(("screen", false))
+        );
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "stop", "enabled": false})),
+            None
+        );
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "camera"})),
+            None
+        );
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "screen", "enabled": "yes"})),
+            None
         );
     }
 }

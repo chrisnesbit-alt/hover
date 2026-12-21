@@ -6,6 +6,14 @@ import { tools as voiceTools } from './voice-tools.js'
 const stop = 'pause_or_stop_agent'
 const tools = new Set(voiceTools)
 const open = (channel) => channel?.readyState === 'open'
+const STALL_WINDOW_MS = 25000
+const STALL_THRESHOLD = 3
+const WAITING_FILLER_RE =
+  /\b(?:still waiting|waiting (?:on|for) (?:confirmation|the confirmation|a response|a result|it to finish|that to finish)|taking a (?:second|moment|sec|little while|bit)|let you know (?:the |as soon as )?(?:moment|second|minute)|(?:hold|hang) on (?:just )?a (?:second|moment|sec)|give (?:it|me) (?:just )?a (?:second|moment|sec)|still (?:working on|checking on|processing) (?:it|that))\b/i
+
+export function isWaitingFiller(text) {
+  return typeof text === 'string' && WAITING_FILLER_RE.test(text)
+}
 async function waitForClose(done, delay) {
   let timeout
   try {
@@ -73,6 +81,8 @@ export class DuplexPeer {
     this.speakingUntil = 0
     this.captions = new Captions()
     this.pending = new Map()
+    this.activeTools = 0
+    this.stallHits = []
     this.done = new Promise((resolve) => {
       this.completed = resolve
     })
@@ -150,12 +160,19 @@ export class DuplexPeer {
           if (!current()) return
           let event
           try {
-            if ((typeof data === 'string' ? data.length : data.byteLength) > 262144) return
+            if ((typeof data === 'string' ? data.length : data.byteLength) > 262144) {
+              this.diag('event_dropped', '', '', 'DataChannel event exceeded 256 KiB limit')
+              return
+            }
             event = JSON.parse(typeof data === 'string' ? data : new TextDecoder().decode(data))
           } catch {
+            this.diag('event_dropped', '', '', 'Malformed JSON on DataChannel')
             return
           }
-          if (!event || typeof event.event_type !== 'string') return
+          if (!event || typeof event.event_type !== 'string') {
+            this.diag('event_dropped', '', '', 'Missing event_type on DataChannel')
+            return
+          }
           leg.events = channel
           this.event(event, leg)
         }
@@ -221,39 +238,152 @@ export class DuplexPeer {
       // Allow the service to detach first. Never open a second live client.
       clearTimeout(leg.drain)
       leg.drain = setTimeout(() => this.resume(leg), 3500)
-    } else if (type === 'error') this.fail('Gemini voice session failed')
-    else if (type === 'function_call' && leg.established) this.invoke(event)
-    else this.content(event)
+    } else if (type === 'error') {
+      const detail =
+        (typeof event.error?.message === 'string' && event.error.message) ||
+        (typeof event.message === 'string' && event.message) ||
+        (typeof event.error?.code === 'string' && event.error.code) ||
+        'Gemini voice session failed'
+      this.diag('server_error', '', '', detail)
+      this.fail('Gemini voice session failed')
+    } else if (type === 'function_call') {
+      if (leg.established) this.invoke(event)
+      else
+        this.diag(
+          'function_call_dropped',
+          typeof event.name === 'string' ? event.name : '',
+          typeof (event.call_id ?? event.id) === 'string' ? (event.call_id ?? event.id) : '',
+          'function_call arrived before interaction.connected',
+          true,
+        )
+    } else this.content(event)
+  }
+  diag(kind, name = '', callId = '', detail = '', preIpc = false) {
+    if (typeof this.send !== 'function') return
+    const clean = (value, max) =>
+      typeof value === 'string' ? value.replace(/[\r\n\t]+/g, ' ').trim().slice(0, max) : ''
+    try {
+      Promise.resolve(
+        this.send('voice_diag', {
+          id: this.id,
+          kind: clean(kind, 60),
+          name: clean(name, 80),
+          callId: clean(callId, 160),
+          detail: clean(detail, 240),
+          preIpc: Boolean(preIpc),
+        }),
+      ).catch(() => {})
+    } catch {
+      /* best-effort diagnostic */
+    }
   }
   content(event) {
     // Duplex opens one continuous output stream, including digital silence.
     // Only audio at the point of playback tells us who is speaking.
     if (event.event_type.startsWith('output.transcript.')) {
       const caption = this.captions.read(event)
-      if (caption) this.receive(caption)
+      if (caption) {
+        this.receive(caption)
+        this.trackStall(caption)
+      }
     }
   }
-  async invoke({ name, call_id: callId, arguments: args }) {
+  trackStall(caption, now = Date.now()) {
+    if (!caption || caption.type !== 'text') return false
+    if (caption.role === 'user') {
+      this.stallHits = []
+      return false
+    }
+    if (caption.role !== 'agent') return false
+    if (this.pending.size > 0 || this.activeTools > 0) {
+      this.stallHits = []
+      return false
+    }
+    if (!isWaitingFiller(caption.text)) {
+      this.stallHits = []
+      return false
+    }
+    this.stallHits = this.stallHits.filter((t) => now - t <= STALL_WINDOW_MS)
+    this.stallHits.push(now)
+    if (this.stallHits.length >= STALL_THRESHOLD) {
+      this.stallHits = []
+      this.diag(
+        'duplex_stall_detected',
+        '',
+        '',
+        '3+ consecutive idle waiting transcripts within 25s with no active tool',
+      )
+      return true
+    }
+    return false
+  }
+  async invoke(event) {
+    const name = event?.name
+    const callId = event?.call_id ?? event?.id
+    const rawArgs = event?.arguments ?? event?.args
     if (
       typeof name !== 'string' ||
+      !name ||
       name.length > 80 ||
       typeof callId !== 'string' ||
       !callId ||
       callId.length > 160
-    )
+    ) {
+      this.diag(
+        'function_call_dropped',
+        typeof name === 'string' ? name : '',
+        typeof callId === 'string' ? callId : '',
+        'Invalid function_call name or call_id',
+        true,
+      )
       return
+    }
+    this.stallHits = []
+    this.diag('function_call_received', name, callId, '')
     if (name === stop) {
       this.toolGeneration++
       this.pending.clear()
     }
     const generation = this.toolGeneration
     const reply = { event_type: 'function_result', call_id: callId, name, is_error: false }
+    let preIpc = true
+    this.activeTools++
     try {
-      if (!tools.has(name) || (name !== stop && this.muted)) throw Error()
-      reply.result = await this.send('voice_tool', { id: this.id, callId, name, args: args ?? {} })
-    } catch {
+      if (!tools.has(name)) throw Error('Unsupported tool')
+      if (name !== stop && this.muted) throw Error('Microphone is muted')
+      let parsedArgs = {}
+      if (rawArgs !== undefined && rawArgs !== null && rawArgs !== '') {
+        if (typeof rawArgs === 'string') {
+          const trimmed = rawArgs.trim()
+          if (trimmed) {
+            let parsed
+            try {
+              parsed = JSON.parse(trimmed)
+            } catch {
+              throw Error('Malformed JSON tool arguments')
+            }
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              throw Error('Expected a JSON object for tool arguments')
+            }
+            parsedArgs = parsed
+          }
+        } else if (typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+          parsedArgs = rawArgs
+        } else {
+          throw Error('Expected an object for tool arguments')
+        }
+      }
+      preIpc = false
+      reply.result = await this.send('voice_tool', { id: this.id, callId, name, args: parsedArgs })
+    } catch (err) {
       reply.is_error = true
-      reply.result = { error: 'Tool stopped or unavailable' }
+      const raw = typeof err?.message === 'string' ? err.message : typeof err === 'string' ? err : ''
+      const message = raw.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 200)
+      const detail = message || 'Tool failed'
+      reply.result = { error: detail }
+      this.diag('function_call_error', name, callId, detail, preIpc)
+    } finally {
+      this.activeTools = Math.max(0, this.activeTools - 1)
     }
     if (this.ending || generation !== this.toolGeneration) return
     if (this.direct) return this.direct.input('duplex_result', JSON.stringify(reply))
@@ -271,6 +401,31 @@ export class DuplexPeer {
       }
     } catch {
       this.fail('Voice channel unavailable')
+    }
+  }
+  sendVideoFrame(base64Jpeg) {
+    if (this.ending || this.reconnecting || typeof base64Jpeg !== 'string' || !base64Jpeg) return false
+    if (this.direct) {
+      if (base64Jpeg.length > 65536) return false
+      this.direct.input('duplex_video', base64Jpeg)
+      return true
+    }
+    const leg = this.leg
+    if (!leg?.established || leg.draining || !open(leg.events)) return false
+    if ((leg.events.bufferedAmount || 0) > 65536) return false
+    const payload = JSON.stringify({
+      event_type: 'input.video.append',
+      mime_type: 'image/jpeg',
+      data: base64Jpeg,
+      stream_id: 'main',
+    })
+    const cap = Math.min(65536, leg.pc?.sctp?.maxMessageSize || 65536)
+    if (payload.length > cap) return false
+    try {
+      leg.events.send(payload)
+      return true
+    } catch {
+      return false
     }
   }
   setMuted(value) {
@@ -360,6 +515,7 @@ export class DuplexPeer {
     leg.pc.ontrack = leg.pc.onconnectionstatechange = leg.pc.ondatachannel = null
     leg.pc.close()
     this.captions.streams.clear()
+    this.stallHits = []
   }
   async end() {
     if (this.ending) return
@@ -368,6 +524,7 @@ export class DuplexPeer {
     const leg = this.leg
     if (leg?.speaker) leg.speaker.muted = true
     this.pending.clear()
+    this.stallHits = []
     this.direct?.end()
     this.input?.close()
     this.context?.close().catch(() => {})

@@ -1,4 +1,11 @@
-import { voiceLine, voiceToolName, reviseSpeech, finishSpeech } from './voice-receipts.js'
+import {
+  voiceLine,
+  voiceToolName,
+  reviseSpeech,
+  finishSpeech,
+  hydrateVoiceHistory,
+  mergeVoiceHistory,
+} from './voice-receipts.js'
 import { tables } from './research.js'
 import {
   $,
@@ -29,6 +36,8 @@ const toolIcons = new Map([
   ['save_memory', 'stack'],
   ['recall_memory', 'stack'],
   ['inspect_screen', 'monitor'],
+  ['point_on_screen', 'crosshair'],
+  ['skydive_act', 'lightning'],
   ['run_desktop_task', 'cursor-click'],
   ['control_app_ui', 'squares-four'],
   ['control_studio', 'sliders-horizontal'],
@@ -57,6 +66,7 @@ export function consoleUI(ctx) {
   const editor = studio(ctx)
   const handoff = coding(ctx)
   let turnVersion = 0,
+    voiceHistoryVersion = 0,
     turns = [],
     speechDirty = false,
     speechFrame = 0
@@ -94,6 +104,21 @@ export function consoleUI(ctx) {
     const version = ++turnVersion
     const saved = await send('conversation')
     if (version === turnVersion) showTurns(saved)
+  }
+  async function restoreVoiceHistory(activeSessionId = '') {
+    const version = ++voiceHistoryVersion
+    const saved = await send('voice_history', { limit: 120 }).catch(() => [])
+    if (version !== voiceHistoryVersion || !Array.isArray(saved) || !saved.length) return
+    const hydrated = hydrateVoiceHistory(saved, activeSessionId, inCall ? callNumber : 0)
+    if (!hydrated.length) return
+    const hadNone = !transcript.length
+    const merged = mergeVoiceHistory(transcript, hydrated)
+    if (merged.length === transcript.length && merged.every((item, idx) => item === transcript[idx]))
+      return
+    transcript = merged
+    if (hadNone && !entries.length && !turns.length && !inCall && log === 'actions')
+      chooseLog('speech')
+    showSpeech()
   }
   let entries = [],
     transcript = [],
@@ -364,6 +389,7 @@ export function consoleUI(ctx) {
     showVoiceTools()
   }
   function speech(t) {
+    const raw = t
     if (inCall && ['tool_started', 'tool', 'tool_cancelled'].includes(t.type)) trackVoiceTool(t)
     if (t.type === 'turn' || t.type === 'interrupt') {
       if (finishSpeech(transcript.at(-1), t.type)) showSpeech()
@@ -384,11 +410,18 @@ export function consoleUI(ctx) {
       showSpeechDeferred()
       return
     }
-    transcript.push({ ...t, callNumber, session: callNumber })
+    transcript.push({
+      ...t,
+      callNumber,
+      session: callNumber,
+      ...(typeof raw?.id === 'string' && raw.id ? { sessionId: raw.id } : {}),
+      ...(typeof raw?.callId === 'string' && raw.callId ? { callId: raw.callId } : {}),
+    })
     transcript = transcript.slice(-120)
     showSpeech()
   }
   function resetConversation() {
+    voiceHistoryVersion++
     showTurns([])
     transcript = []
     voiceTools.clear()
@@ -427,6 +460,9 @@ export function consoleUI(ctx) {
     $('#conversation').hidden = kind !== 'history'
     const clear = $('[data-action="clear"]')
     clear.hidden = kind === 'history'
+    const clearLabel = kind === 'speech' ? 'Clear voice transcript' : 'Clear local activity'
+    clear.title = clearLabel
+    clear.setAttribute('aria-label', clearLabel)
     for (const key of ['replay', 'jsonl']) $('[data-action="' + key + '"]').hidden = kind !== 'actions'
     all('[data-log]').forEach((b) => b.classList.toggle('active', b.dataset.log === log))
     if (kind === 'speech' && speechDirty) showSpeech()
@@ -707,23 +743,37 @@ export function consoleUI(ctx) {
       if (
         action === 'clear' &&
         (await ask(
-          'Clear activity?',
-          'This deletes the local action log, its previews and the current transcript. Saved memories and usage totals stay on this device.',
+          log === 'speech' ? 'Clear transcript?' : 'Clear activity?',
+          log === 'speech'
+            ? 'This deletes the saved voice transcript and tool receipts from this device. Action logs, saved memories and usage totals stay.'
+            : 'This deletes the local action log, its previews and the saved voice transcript. Saved memories and usage totals stay on this device.',
           'Clear',
         ))
       ) {
-        await send('clear')
-        stopReplay()
-        entries = []
-        transcript = []
-        voiceTools.clear()
-        showVoiceTools()
-        toolCount = 0
-        showList()
-        showSpeech()
-        inspect(null)
-        answer('')
-        $('#plan').hidden = true
+        if (log === 'speech') {
+          await send('clear_voice_history').catch(() => {})
+          voiceHistoryVersion++
+          transcript = []
+          voiceTools.clear()
+          showVoiceTools()
+          toolCount = 0
+          showSpeech()
+        } else {
+          await send('clear')
+          await send('clear_voice_history').catch(() => {})
+          voiceHistoryVersion++
+          stopReplay()
+          entries = []
+          transcript = []
+          voiceTools.clear()
+          showVoiceTools()
+          toolCount = 0
+          showList()
+          showSpeech()
+          inspect(null)
+          answer('')
+          $('#plan').hidden = true
+        }
       }
       if (action === 'jsonl') {
         await send('export', { format: 'jsonl' })
@@ -776,6 +826,7 @@ export function consoleUI(ctx) {
     control,
     step,
     restoreTurns,
+    restoreVoiceHistory,
     resetConversation,
     showTurns,
     refreshWorkflows,

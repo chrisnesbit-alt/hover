@@ -26,7 +26,11 @@ fn configuration(voice: &str) -> Value {
                 .unwrap()
                 .values_mut()
             {
-                prop["type"] = json!("string")
+                let kind = prop["type"]
+                    .as_str()
+                    .unwrap_or("STRING")
+                    .to_ascii_lowercase();
+                prop["type"] = json!(kind);
             }
             tool
         })
@@ -35,7 +39,7 @@ fn configuration(voice: &str) -> Value {
         "model": "gemini-live-duplex-1",
         "store": false,
         "system_instruction": instructions(false),
-        "generation_config": {"thinking_level":"low","speech_config":[{"voice":voice}]},
+        "generation_config": {"thinking_level":"medium","speech_config":[{"voice":voice}]},
         "tools":functions
     })
 }
@@ -162,6 +166,42 @@ mod tests {
         let config = configuration("Aoede");
         assert_eq!(config["store"], false);
         assert_eq!(config["model"], "gemini-live-duplex-1");
+        assert_eq!(config["generation_config"]["thinking_level"], "medium");
+        let sys = config["system_instruction"].as_str().unwrap();
+        assert!(
+            sys.len() <= 2600,
+            "duplex system instruction should stay concise (got {} chars)",
+            sys.len()
+        );
+        for phrase in [
+            "skydive_act",
+            "camera_on",
+            "camera_off",
+            "screen_on",
+            "screen_off",
+            "point_on_screen",
+            "real Mac screen",
+            "persist: true",
+            "clear: true",
+            "draw",
+            "run_desktop_task",
+            "function_result",
+            "named website or browser service",
+            "pass names exactly as heard, even if misspelled",
+            "research_with_firecrawl for unqualified web research",
+            "Opening several links, results, or headlines means the current page unless another site is named",
+            "adjusting the current Studio image, not generating a new one",
+            "Your screen means the display with the Hover widget",
+            "relative dates as spoken unless asked to calculate a date",
+            "verified desktop changes in-call",
+            "Continue through short acknowledgements",
+            "Hover handles explicit requests to change its speaking voice locally. Wait for it to reconnect without calling a tool.",
+        ] {
+            assert!(
+                sys.contains(phrase),
+                "duplex system instruction missing required phrase: {phrase}"
+            );
+        }
         let funcs = config["tools"].as_array().unwrap();
         assert_eq!(funcs.len(), tools::TOOLS.len());
         for (tool, (name, _, _)) in funcs.iter().zip(tools::TOOLS) {
@@ -171,6 +211,25 @@ mod tests {
             assert_eq!(tool["parameters"]["type"], "object");
             assert!(!name.starts_with("control_"));
             assert_ne!(name, "approve");
+            for (key, prop) in tool["parameters"]["properties"].as_object().unwrap() {
+                assert!(
+                    prop["description"].as_str().is_some_and(|d| !d.is_empty()),
+                    "missing duplex description for {name}.{key}"
+                );
+            }
+            if name == "point_on_screen" {
+                assert_eq!(tool["parameters"]["properties"]["x"]["type"], "number");
+                assert_eq!(tool["parameters"]["properties"]["y"]["type"], "number");
+                assert_eq!(tool["parameters"]["properties"]["style"]["type"], "string");
+                assert_eq!(tool["parameters"]["properties"]["persist"]["type"], "boolean");
+                assert_eq!(tool["parameters"]["properties"]["clear"]["type"], "boolean");
+            }
+            if name == "skydive_act" {
+                assert_eq!(tool["parameters"]["properties"]["action"]["type"], "string");
+                assert_eq!(tool["parameters"]["properties"]["x"]["type"], "number");
+                assert_eq!(tool["parameters"]["properties"]["y"]["type"], "number");
+                assert_eq!(tool["parameters"]["properties"]["amount"]["type"], "number");
+            }
         }
     }
 }
