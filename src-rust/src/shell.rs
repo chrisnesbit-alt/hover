@@ -176,6 +176,7 @@ struct OverlayState {
     shielded: bool,
     reason: String,
     annotated: bool,
+    pinned: bool,
     annotated_at: Option<std::time::Instant>,
     takeover_until: Option<std::time::Instant>,
 }
@@ -190,23 +191,54 @@ impl OverlayState {
                 .is_some_and(|until| std::time::Instant::now() < until)
     }
     fn begin_annotation(&mut self) {
+        self.begin_annotation_mode(false);
+    }
+    fn begin_annotation_mode(&mut self, pinned: bool) {
         self.annotated = true;
+        self.pinned = pinned;
         self.annotated_at = Some(std::time::Instant::now());
         self.takeover_until = None;
     }
     fn begin_target(&mut self) {
         self.annotated = false;
+        self.pinned = false;
         self.annotated_at = None;
         self.takeover_until = None;
     }
     fn clear_annotation(&mut self) -> bool {
         self.annotated = false;
+        self.pinned = false;
         self.annotated_at = None;
         self.keep_visible()
     }
     fn should_retire(&self, expected_id: u64, current_id: u64) -> bool {
         expected_id == current_id && !self.keep_visible()
     }
+}
+
+fn overlay_annotation_ttl(payload: &Value) -> Option<u64> {
+    if payload["persist"].as_bool() == Some(true)
+        || payload["ttl_ms"].as_u64() == Some(0)
+        || payload["ttl_ms"].as_f64().is_some_and(|v| v == 0.0)
+    {
+        return None;
+    }
+    Some(
+        payload["ttl_ms"]
+            .as_u64()
+            .unwrap_or(5500)
+            .clamp(1000, 30_000),
+    )
+}
+
+fn parse_vision_command(payload: &Value) -> Option<(&'static str, bool)> {
+    let source = match payload["source"].as_str()? {
+        "camera" => "camera",
+        "screen" => "screen",
+        _ => return None,
+    };
+    let enabled = payload["enabled"].as_bool()?;
+    Some((source, enabled))
 }
 
 #[derive(Default)]
@@ -786,6 +818,7 @@ fn emit_overlay_takeover(app: &AppHandle, reason: &str) {
     if let Some(state) = app.try_state::<Desktop>() {
         let mut st = state.overlay.lock().unwrap();
         st.annotated = false;
+        st.pinned = false;
         st.annotated_at = None;
         st.takeover_until = Some(std::time::Instant::now() + Duration::from_millis(1900));
     }
@@ -992,6 +1025,7 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
         "voice_state" if payload["active"] == false => {
             #[cfg(target_os = "macos")]
             source_display_picker(app, None, 0);
+            clear_overlay_annotations(app);
             apply_vision_state(
                 app,
                 &json!({
@@ -1008,35 +1042,50 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
             send(app, "widget", kind, &payload);
             return;
         }
+        "vision_command" => {
+            if let Some((source, enabled)) = parse_vision_command(&payload) {
+                send(
+                    app,
+                    "widget",
+                    "vision_command",
+                    &json!({ "source": source, "enabled": enabled }),
+                );
+            }
+            return;
+        }
         "vision_state" => {
             apply_vision_state(app, &payload, true);
             return;
         }
+        "overlay_clear" => {
+            clear_overlay_annotations(app);
+            return;
+        }
         "overlay_annotate" if OVERLAY => {
+            let ttl = overlay_annotation_ttl(&payload);
+            let pinned = ttl.is_none();
             if let Some(state) = app.try_state::<Desktop>() {
-                state.overlay.lock().unwrap().begin_annotation();
+                state.overlay.lock().unwrap().begin_annotation_mode(pinned);
             }
             expand_overlay(app);
             send(app, "overlay", "overlay_annotate", &payload);
-            let ttl_ms = payload["ttl_ms"]
-                .as_u64()
-                .unwrap_or(5500)
-                .clamp(1000, 30_000);
             let id = OVERLAY_ID.fetch_add(1, Ordering::SeqCst) + 1;
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(ttl_ms + 450)).await;
-                if OVERLAY_ID.load(Ordering::SeqCst) == id {
-                    let keep = if let Some(d) = app.try_state::<Desktop>() {
-                        d.overlay.lock().unwrap().clear_annotation()
-                    } else {
-                        false
-                    };
-                    if !keep {
-                        hide_overlay(&app);
+            if let Some(ttl_ms) = ttl {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(ttl_ms + 450)).await;
+                    if OVERLAY_ID.load(Ordering::SeqCst) == id {
+                        let keep = if let Some(d) = app.try_state::<Desktop>() {
+                            d.overlay.lock().unwrap().clear_annotation()
+                        } else {
+                            false
+                        };
+                        if !keep {
+                            hide_overlay(&app);
+                        }
                     }
-                }
-            });
+                });
+            }
             return;
         }
 
@@ -3172,6 +3221,100 @@ mod profile_tests {
         assert_eq!(
             super::voice_diag_notice("function_call_dropped", "skydive_act", "late", None),
             Some(("skydive_act could not run: late".to_owned(), true))
+        );
+    }
+
+    #[test]
+    fn pinned_overlay_annotations_skip_ttl_and_clear_cleanly() {
+        use serde_json::json;
+
+        // Pinned payloads (persist: true or ttl_ms: 0) return None so no auto-hide timer runs.
+        assert_eq!(
+            super::overlay_annotation_ttl(&json!({"x": 0.5, "y": 0.5, "persist": true})),
+            None
+        );
+        assert_eq!(
+            super::overlay_annotation_ttl(
+                &json!({"x": 0.5, "y": 0.5, "persist": true, "ttl_ms": 5500})
+            ),
+            None
+        );
+        assert_eq!(
+            super::overlay_annotation_ttl(&json!({"x": 0.5, "y": 0.5, "ttl_ms": 0})),
+            None
+        );
+        assert_eq!(
+            super::overlay_annotation_ttl(&json!({"x": 0.5, "y": 0.5, "ttl_ms": 0.0})),
+            None
+        );
+
+        // Non-pinned payloads default to 5500ms and clamp to 1000..=30_000ms.
+        assert_eq!(
+            super::overlay_annotation_ttl(&json!({"x": 0.5, "y": 0.5, "persist": false})),
+            Some(5500)
+        );
+        assert_eq!(
+            super::overlay_annotation_ttl(&json!({"x": 0.5, "y": 0.5, "ttl_ms": 200})),
+            Some(1000)
+        );
+        assert_eq!(
+            super::overlay_annotation_ttl(&json!({"x": 0.5, "y": 0.5, "ttl_ms": 99_000})),
+            Some(30_000)
+        );
+
+        // Lifecycle: pinned state stays visible until cleared or replaced by a target reticle.
+        let mut st = super::OverlayState::default();
+        st.begin_annotation_mode(true);
+        assert!(st.annotated);
+        assert!(st.pinned);
+        assert!(st.keep_visible());
+        assert!(!st.should_retire(5, 5));
+
+        assert!(!st.clear_annotation());
+        assert!(!st.annotated);
+        assert!(!st.pinned);
+        assert!(!st.keep_visible());
+        assert!(st.should_retire(6, 6));
+
+        st.begin_annotation_mode(true);
+        assert!(st.pinned);
+        st.begin_target();
+        assert!(!st.annotated);
+        assert!(!st.pinned);
+        assert!(!st.keep_visible());
+    }
+
+    #[test]
+    fn vision_command_parser_validates_sources_and_enabled_flags() {
+        use serde_json::json;
+
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "camera", "enabled": true})),
+            Some(("camera", true))
+        );
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "camera", "enabled": false})),
+            Some(("camera", false))
+        );
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "screen", "enabled": true})),
+            Some(("screen", true))
+        );
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "screen", "enabled": false})),
+            Some(("screen", false))
+        );
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "stop", "enabled": false})),
+            None
+        );
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "camera"})),
+            None
+        );
+        assert_eq!(
+            super::parse_vision_command(&json!({"source": "screen", "enabled": "yes"})),
+            None
         );
     }
 }

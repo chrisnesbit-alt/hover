@@ -560,70 +560,70 @@ function renderOverlayAnnotations() {
   svg.setAttribute('width', String(vw))
   svg.setAttribute('height', String(vh))
   const svgParts = [
-    '<defs><filter id="skydive-glow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="2" stdDeviation="4" flood-opacity="0.35"/></filter></defs>',
+    '<defs><filter id="skydive-glow" x="-40%" y="-40%" width="180%" height="180%"><feDropShadow dx="0" dy="3" stdDeviation="6" flood-opacity="0.52"/></filter></defs>',
   ]
   const labelParts = []
   for (const ann of overlayAnnotations) {
-    const cx = Math.max(24, Math.min(vw - 24, ann.x * vw))
-    const cy = Math.max(24, Math.min(vh - 24, ann.y * vh))
-    const bw = ann.w > 0 ? Math.max(36, Math.min(vw - 24, ann.w * vw)) : 0
-    const bh = ann.h > 0 ? Math.max(28, Math.min(vh - 24, ann.h * vh)) : 0
-    const cls = ann.fading ? 'skydive-item fading' : 'skydive-item'
+    const cx = Math.max(28, Math.min(vw - 28, ann.x * vw))
+    const cy = Math.max(28, Math.min(vh - 28, ann.y * vh))
+    const bw = ann.w > 0 ? Math.max(44, Math.min(vw - 28, ann.w * vw)) : 0
+    const bh = ann.h > 0 ? Math.max(36, Math.min(vh - 28, ann.h * vh)) : 0
+    const cls = `skydive-item${ann.persist ? ' pinned' : ''}${ann.fading ? ' fading' : ''}`
     let labelX = cx
-    let labelY = cy - 42
+    let labelY = cy - 58
     if (ann.style === 'box') {
-      const rw = bw || 150
-      const rh = bh || 72
-      const rx = Math.max(12, Math.min(vw - rw - 12, cx - rw / 2))
-      const ry = Math.max(12, Math.min(vh - rh - 12, cy - rh / 2))
+      const rw = bw || 176
+      const rh = bh || 84
+      const rx = Math.max(14, Math.min(vw - rw - 14, cx - rw / 2))
+      const ry = Math.max(14, Math.min(vh - rh - 14, cy - rh / 2))
       svgParts.push(
         `<g class="${cls} skydive-box" filter="url(#skydive-glow)">` +
-          `<rect class="skydive-box-fill" x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="12" ry="12"/>` +
-          `<rect class="skydive-box-stroke" x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="12" ry="12"/>` +
+          `<rect class="skydive-box-fill" x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="14" ry="14"/>` +
+          `<rect class="skydive-box-stroke" x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="14" ry="14"/>` +
           `</g>`,
       )
       labelX = rx + rw / 2
-      labelY = ry > 52 ? ry - 14 : ry + rh + 28
+      labelY = ry > 64 ? ry - 20 : ry + rh + 32
     } else if (ann.style === 'arrow') {
       const fromRight = cx > vw * 0.65
       const fromBottom = cy > vh * 0.68
-      const sx = cx + (fromRight ? -78 : 78)
-      const sy = cy + (fromBottom ? -62 : 62)
+      const sx = cx + (fromRight ? -94 : 94)
+      const sy = cy + (fromBottom ? -76 : 76)
       const angle = Math.atan2(cy - sy, cx - sx)
-      const headLen = 15
+      const headLen = 19
       const ax1 = cx - headLen * Math.cos(angle - 0.45)
       const ay1 = cy - headLen * Math.sin(angle - 0.45)
       const ax2 = cx - headLen * Math.cos(angle + 0.45)
       const ay2 = cy - headLen * Math.sin(angle + 0.45)
-      const ctrlX = (sx + cx) / 2 + (fromRight ? -10 : 10)
-      const ctrlY = (sy + cy) / 2 - 14
+      const ctrlX = (sx + cx) / 2 + (fromRight ? -12 : 12)
+      const ctrlY = (sy + cy) / 2 - 16
       svgParts.push(
         `<g class="${cls} skydive-arrow" filter="url(#skydive-glow)">` +
-          `<circle class="skydive-dot-pulse" cx="${cx}" cy="${cy}" r="14"/>` +
-          `<circle class="skydive-dot-core" cx="${cx}" cy="${cy}" r="4.5"/>` +
+          `<circle class="skydive-dot-pulse" cx="${cx}" cy="${cy}" r="18"/>` +
+          `<circle class="skydive-dot-core" cx="${cx}" cy="${cy}" r="5.5"/>` +
           `<path class="skydive-arrow-shaft" d="M ${sx} ${sy} Q ${ctrlX} ${ctrlY} ${cx} ${cy}"/>` +
           `<path class="skydive-arrow-head" d="M ${ax1} ${ay1} L ${cx} ${cy} L ${ax2} ${ay2}"/>` +
           `</g>`,
       )
       labelX = sx
-      labelY = fromBottom ? sy - 16 : sy + 20
+      labelY = fromBottom ? sy - 22 : sy + 26
     } else {
-      const r = bw || bh ? Math.max(22, Math.min(180, Math.max(bw, bh) / 2)) : 34
+      const r = bw || bh ? Math.max(28, Math.min(220, Math.max(bw, bh) / 2)) : 46
       svgParts.push(
         `<g class="${cls} skydive-circle" filter="url(#skydive-glow)">` +
-          `<circle class="skydive-ring-halo" cx="${cx}" cy="${cy}" r="${r + 8}"/>` +
+          `<circle class="skydive-ring-halo" cx="${cx}" cy="${cy}" r="${r + 12}"/>` +
           `<circle class="skydive-ring-main" cx="${cx}" cy="${cy}" r="${r}"/>` +
-          `<circle class="skydive-dot-core" cx="${cx}" cy="${cy}" r="3.5"/>` +
+          `<circle class="skydive-dot-core" cx="${cx}" cy="${cy}" r="5"/>` +
           `</g>`,
       )
       labelX = cx
-      labelY = cy - r > 52 ? cy - r - 16 : cy + r + 26
+      labelY = cy - r > 68 ? cy - r - 24 : cy + r + 32
     }
     if (ann.label) {
-      const clampedX = Math.max(96, Math.min(vw - 96, labelX))
-      const clampedY = Math.max(36, Math.min(vh - 36, labelY))
+      const clampedX = Math.max(120, Math.min(vw - 120, labelX))
+      const clampedY = Math.max(40, Math.min(vh - 40, labelY))
       labelParts.push(
-        `<div class="skydive-pill${ann.fading ? ' fading' : ''}" style="left:${Math.round(clampedX)}px;top:${Math.round(clampedY)}px">${safe(plain(ann.label))}</div>`,
+        `<div class="skydive-pill${ann.persist ? ' pinned' : ''}${ann.fading ? ' fading' : ''}" style="left:${Math.round(clampedX)}px;top:${Math.round(clampedY)}px">${safe(plain(ann.label))}</div>`,
       )
     }
   }
@@ -641,7 +641,11 @@ function addOverlayAnnotation(payload = {}) {
   const norm = (v, dim) => (v > 1 ? Math.max(0, Math.min(1, v / Math.max(1, dim))) : Math.max(0, Math.min(1, v)))
   const vw = window.innerWidth || 1280
   const vh = window.innerHeight || 720
-  const ttl = Math.max(800, Math.min(15000, Number(payload.ttl_ms) || 4500))
+  const rawTtl = payload.ttl_ms
+  const persist =
+    payload.persist === true ||
+    (rawTtl !== undefined && rawTtl !== null && rawTtl !== '' && Number(rawTtl) === 0)
+  const ttl = persist ? 0 : Math.max(800, Math.min(15000, Number(rawTtl) || 4500))
   const style = ['circle', 'box', 'arrow'].includes(payload.style) ? payload.style : 'circle'
   const item = {
     id: overlayNextId++,
@@ -651,23 +655,34 @@ function addOverlayAnnotation(payload = {}) {
     h: Number(payload.h) > 0 ? norm(Number(payload.h), vh) : 0,
     label: typeof payload.label === 'string' ? payload.label.slice(0, 120) : '',
     style,
+    persist,
     fading: false,
     fadeTimer: null,
     removeTimer: null,
+  }
+  if (persist) {
+    overlayAnnotations = overlayAnnotations.filter((entry) => {
+      if (!entry.persist) return true
+      clearTimeout(entry.fadeTimer)
+      clearTimeout(entry.removeTimer)
+      return false
+    })
   }
   while (overlayAnnotations.length >= 6) {
     const oldest = overlayAnnotations.shift()
     clearTimeout(oldest.fadeTimer)
     clearTimeout(oldest.removeTimer)
   }
-  item.fadeTimer = setTimeout(() => {
-    item.fading = true
-    renderOverlayAnnotations()
-  }, Math.max(300, ttl - 380))
-  item.removeTimer = setTimeout(() => {
-    overlayAnnotations = overlayAnnotations.filter((entry) => entry.id !== item.id)
-    renderOverlayAnnotations()
-  }, ttl)
+  if (!persist) {
+    item.fadeTimer = setTimeout(() => {
+      item.fading = true
+      renderOverlayAnnotations()
+    }, Math.max(300, ttl - 380))
+    item.removeTimer = setTimeout(() => {
+      overlayAnnotations = overlayAnnotations.filter((entry) => entry.id !== item.id)
+      renderOverlayAnnotations()
+    }, ttl)
+  }
   overlayAnnotations.push(item)
   renderOverlayAnnotations()
 }
@@ -720,6 +735,28 @@ async function toggleVision(source) {
     await send('voice_toggle')
   }
   await send('vision_toggle', { source })
+}
+async function applyVisionCommand(payload = {}) {
+  if (!floating || !vision) return
+  const { source, enabled } = payload
+  if ((source !== 'camera' && source !== 'screen') || typeof enabled !== 'boolean') return
+  if (preferenceChange) await preferenceChange
+  if (enabled) {
+    if (state?.prefs?.local_only) return
+    if (!visionVoice(state?.prefs?.voice)) return
+    if (!voice?.open || !voice?.id) return
+    if (vision.sessionId !== voice.id) vision.attach(voice.id)
+    if (source === 'camera') {
+      if (!vision.camera) await vision.setCamera(true)
+    } else if (!vision.screen) {
+      await vision.setScreen(true)
+    }
+  } else if (source === 'camera') {
+    if (vision.camera) await vision.setCamera(false)
+  } else if (vision.screen) {
+    await vision.setScreen(false)
+  }
+  renderStatus()
 }
 let feedFrame = 0,
   lastMicIcon = ''
@@ -1808,6 +1845,9 @@ function event(kind, payload) {
       break
     case 'vision_toggle':
       if (floating) protect(null, () => toggleVision(payload.source || 'camera'))
+      break
+    case 'vision_command':
+      if (floating) protect(null, () => applyVisionCommand(payload))
       break
     case 'vision_frame':
       if (floating) vision?.receiveScreenFrame(payload)

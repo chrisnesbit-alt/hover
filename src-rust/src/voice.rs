@@ -42,11 +42,11 @@ pub(crate) fn instructions(native: bool) -> String {
         concat!(
             "You are Hover, a warm, concise voice copilot. Follow only the user's latest correction; keep relative dates as spoken unless asked to calculate a date. ",
             "HARD RULE: NEVER say an action is running, closing, or completed without invoking the tool and receiving its verified function_result; report only verified results or tool errors. ",
-            "When Live Screen is on and the target is directly visible on screen, prefer skydive_act for fast direct click, double_click, right_click, type, key, scroll, open_app, or close_app. ",
+            "When Live Screen is on and the target is directly visible on screen, prefer skydive_act for fast direct click, double_click, right_click, type, key, scroll, open_app, or close_app. You CAN turn the user's webcam or live screen share on/off via skydive_act (camera_on, camera_off, screen_on, screen_off) whenever asked aloud. ",
             "Use run_desktop_task for complex multi-step workflows, web browsing, shopping, display placement, or when Live Screen is off (include the full goal, constraints, and display wording for open, close, quit, or Mac changes). Your screen means the display with the Hover widget. ",
             "For a named website or browser service (open, use, or ask), send the full request and destination to run_desktop_task; pass names exactly as heard, even if misspelled. Use research_with_firecrawl for unqualified web research. ",
             "Hover tracks verified desktop changes in-call; forward follow-ups ('it', 'them') to run_desktop_task. Opening several links, results, or headlines means the current page unless another site is named. ",
-            "You CAN draw via point_on_screen (x,y 0.0..1.0 or 0..1000, optional w,h, style 'circle'|'box'|'arrow', label) without clicking: for draw, circle, box, highlight, or point on screen/1 FPS video, ALWAYS call point_on_screen—never refuse. ",
+            "You draw directly on the user's real Mac screen using point_on_screen (x,y 0.0..1.0 or 0..1000, optional w,h, style 'circle'|'box'|'arrow', label) without clicking—NEVER say a drawing is only on your screen. For draw, circle, box, highlight, or point on screen/1 FPS video, ALWAYS call point_on_screen—never refuse. Pass persist: true when asked to leave, keep, or pin a circle/highlight on screen, and clear: true when asked to remove or clear it. ",
             "Changing how an image looks means adjusting the current Studio image, not generating a new one. {} ",
             "Use inspect_screen for window text/layout, save_memory/recall_memory for facts (save a memory request once and confirm briefly), and pause_or_stop_agent to stop. ",
             "Continue through short acknowledgements; when interrupted with a new question, answer directly. ",
@@ -80,7 +80,7 @@ fn tool_arg_preview(args: &Value) -> String {
 fn tool_result_summary(result: &Result<Value>, receipt_code: &str) -> String {
     match result {
         Ok(value) => {
-            for key in ["answer", "message", "proposed", "label"] {
+            for key in ["answer", "message", "detail", "proposed", "label"] {
                 if let Some(text) = value.get(key).and_then(Value::as_str).map(str::trim) {
                     if !text.is_empty() {
                         return short(text, 300);
@@ -222,6 +222,7 @@ fn receipt(name: &str, result: &Result<Value>) -> &'static str {
         "run_desktop_task" if v["saved"] == true => "saved",
         "run_desktop_task" if v["matches"].is_array() => "searched",
         "inspect_screen" if v["answer"].is_string() => "inspected",
+        "point_on_screen" if v["cleared"] == true => "cleared",
         "point_on_screen" if v["shown"] == true => "pointed",
         "skydive_act" if v["preview"] == true => "preview",
         "skydive_act" if v["ok"] == true => "acted",
@@ -868,7 +869,14 @@ impl Voice {
         );
         if let Ok(ref val) = result {
             let mutated = match name {
-                "skydive_act" => val["ok"] == true && val["preview"] != true,
+                "skydive_act" => {
+                    val["ok"] == true
+                        && val["preview"] != true
+                        && !matches!(
+                            val["action"].as_str(),
+                            Some("camera_on" | "camera_off" | "screen_on" | "screen_off")
+                        )
+                }
                 "run_desktop_task" => {
                     val.get("proposed").is_none() && val["clarification"] != true
                 }
@@ -1808,7 +1816,7 @@ mod tests {
             assert!(system_text.contains("skydive_act"));
             assert!(system_text.contains("draw"));
             let point = tools.iter().find(|t| t["name"] == "point_on_screen").unwrap();
-            for key in ["x", "y", "w", "h", "label", "style"] {
+            for key in ["x", "y", "w", "h", "label", "style", "persist", "clear"] {
                 assert!(point["parameters"]["properties"][key]["description"]
                     .as_str()
                     .is_some_and(|d| !d.is_empty()));
@@ -2057,7 +2065,7 @@ mod tests {
                 },
                 Arc::new(Network),
                 Arc::new(move |kind, v| {
-                    if matches!(kind, "overlay_annotate" | "voice") {
+                    if matches!(kind, "overlay_annotate" | "overlay_clear" | "voice") {
                         let _ = tx.send((kind.to_owned(), v));
                     }
                 }),
@@ -2122,6 +2130,45 @@ mod tests {
                 && row["meta"]["ok"] == true
                 && row["meta"]["receipt"] == "pointed"
         }));
+
+        let pinned = voice
+            .tool(
+                &rt,
+                &id,
+                "pt-2",
+                "point_on_screen",
+                json!({"x": 0.5, "y": 0.5, "style": "circle", "label": "Pinned", "persist": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pinned, json!({"shown": true, "label": "Pinned", "persist": true}));
+        let mut saw_pinned = false;
+        while let Ok((kind, v)) = rx.try_recv() {
+            if kind == "overlay_annotate" {
+                assert_eq!(v["ttl_ms"], 0);
+                assert_eq!(v["persist"], true);
+                saw_pinned = true;
+            }
+        }
+        assert!(saw_pinned);
+
+        let cleared = voice
+            .tool(&rt, &id, "pt-3", "point_on_screen", json!({"clear": true}))
+            .await
+            .unwrap();
+        assert_eq!(cleared, json!({"cleared": true}));
+        let mut saw_clear = false;
+        let mut saw_clear_receipt = false;
+        while let Ok((kind, v)) = rx.try_recv() {
+            if kind == "overlay_clear" {
+                assert_eq!(v, json!({}));
+                saw_clear = true;
+            } else if kind == "voice" && v["type"] == "tool" && v["callId"] == "pt-3" {
+                assert_eq!(v["receipt"], "cleared");
+                saw_clear_receipt = true;
+            }
+        }
+        assert!(saw_clear && saw_clear_receipt);
         assert!(voice.close_id(&id));
     }
 
@@ -2131,14 +2178,22 @@ mod tests {
         let duplex = instructions(false);
         for (label, text) in [("native", &native), ("duplex", &duplex)] {
             assert!(
-                text.len() <= 2300,
+                text.len() <= 2600,
                 "{label} instructions too long: {} chars",
                 text.len()
             );
             for phrase in [
                 "skydive_act",
+                "camera_on",
+                "camera_off",
+                "screen_on",
+                "screen_off",
                 "run_desktop_task",
                 "point_on_screen",
+                "real Mac screen",
+                "NEVER say a drawing is only on your screen",
+                "persist: true",
+                "clear: true",
                 "without clicking",
                 "function_result",
                 "draw",

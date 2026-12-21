@@ -22,6 +22,7 @@ import {
 } from '../public/vision.js'
 import { consoleView } from '../public/layout.js'
 import { canShowVisionControls } from '../public/voice-controls.js'
+import { voiceLine } from '../public/voice-receipts.js'
 import { DuplexPeer } from '../public/duplex.js'
 import { Conversation } from '../public/audio.js'
 
@@ -673,4 +674,88 @@ test('Console layout includes #console-vision-preview and compact CSS does not h
 
   const css = readFileSync(new URL('../public/app.css', import.meta.url), 'utf8')
   assert.doesNotMatch(css, /\.instrument\.compact\s+\.vision-pip\s*[,{][^}]*display\s*:\s*none/)
+})
+
+test('Voice receipts map cleared highlights and direct skydive actions clearly', () => {
+  const cleared = voiceLine({ type: 'tool', name: 'point_on_screen', ok: true, receipt: 'cleared' })
+  assert.equal(cleared.text, 'Cleared screen highlight')
+  assert.equal(cleared.tone, 'success')
+  assert.equal(cleared.glyph, 'check-circle')
+
+  const pointed = voiceLine({ type: 'tool', name: 'point_on_screen', ok: true, receipt: 'pointed' })
+  assert.equal(pointed.text, 'Highlighted on screen')
+  assert.equal(pointed.tone, 'success')
+
+  const acted = voiceLine({ type: 'tool', name: 'skydive_act', ok: true, receipt: 'acted' })
+  assert.equal(acted.text, 'Direct action sent')
+  assert.equal(acted.tone, 'success')
+})
+
+test('VisionSession handles idempotent vision_command toggles without duplicate starts or stops', async () => {
+  let captureCount = 0
+  const screenOps = []
+  const session = new VisionSession({
+    send: async (op, data) => {
+      if (op === 'vision_screen') screenOps.push(data)
+      return {}
+    },
+    emitFrame: () => {},
+    captureCamera: async () => {
+      captureCount++
+      return makeFakeStream().stream
+    },
+    createVideo: () => makeFakeVideo(),
+    createCanvas: () => makeFakeCanvas(() => 12 * 1024),
+    loadImage: async () => ({ naturalWidth: 1280, naturalHeight: 720 }),
+  })
+  session.attach('sess-cmd')
+
+  // Repeated camera ON is idempotent (only one getUserMedia capture).
+  await session.setCamera(true)
+  await session.setCamera(true)
+  assert.equal(session.camera, true)
+  assert.equal(captureCount, 1)
+
+  // Repeated screen ON is idempotent (only one vision_screen enabled: true).
+  await session.setScreen(true)
+  await session.setScreen(true)
+  assert.equal(session.screen, true)
+  assert.deepEqual(screenOps, [{ id: 'sess-cmd', enabled: true }])
+
+  // Repeated OFF calls are idempotent.
+  await session.setCamera(false)
+  await session.setCamera(false)
+  assert.equal(session.camera, false)
+
+  await session.setScreen(false)
+  await session.setScreen(false)
+  assert.equal(session.screen, false)
+  assert.deepEqual(screenOps, [
+    { id: 'sess-cmd', enabled: true },
+    { id: 'sess-cmd', enabled: false },
+  ])
+})
+
+test('Frontend app wires pinned Skydive annotations, vision_command routing, and bold theme-safe CSS', () => {
+  const appJs = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
+  assert.match(appJs, /case 'vision_command':/)
+  assert.match(appJs, /async function applyVisionCommand/)
+  assert.match(appJs, /payload\.persist === true/)
+  assert.match(appJs, /Number\(rawTtl\) === 0/)
+  assert.match(appJs, /if \(!persist\)\s*\{/)
+  assert.match(appJs, /else if \(kind === 'overlay_clear'\)/)
+
+  const css = readFileSync(new URL('../public/app.css', import.meta.url), 'utf8')
+  const skydiveSection = css.slice(
+    css.indexOf('Skydive Full-Display Overlay'),
+    css.indexOf('Guided macOS Permissions Walkthrough'),
+  )
+  assert.match(skydiveSection, /\.skydive-ring-main\s*\{[^}]*stroke-width:\s*5\s*;/)
+  assert.match(skydiveSection, /\.skydive-box-stroke\s*\{[^}]*stroke-width:\s*4\.5\s*;/)
+  assert.match(skydiveSection, /\.skydive-arrow-shaft,\s*\.skydive-arrow-head\s*\{[^}]*stroke-width:\s*5\s*;/)
+  assert.match(skydiveSection, /\.skydive-item\s*\{[^}]*drop-shadow\(/)
+  assert.match(skydiveSection, /@keyframes skydive-pop/)
+  assert.match(skydiveSection, /\.skydive-pill\.pinned\s*\{/)
+  // Never put raw color-mix(...) in a CSS `color:` property (breaks theme::tests::text_colours_are_read_from_the_stylesheet).
+  assert.doesNotMatch(skydiveSection, /(?:^|[;{\s])color\s*:\s*color-mix\(/i)
 })

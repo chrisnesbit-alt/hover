@@ -1082,7 +1082,7 @@ mod tests {
             for p in schema["properties"].as_object().unwrap().values() {
                 assert!(matches!(
                     p["type"].as_str(),
-                    Some("string" | "integer" | "number")
+                    Some("string" | "integer" | "number" | "boolean")
                 ));
             }
         }

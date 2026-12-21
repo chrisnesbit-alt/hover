@@ -169,13 +169,20 @@ mod tests {
         assert_eq!(config["generation_config"]["thinking_level"], "medium");
         let sys = config["system_instruction"].as_str().unwrap();
         assert!(
-            sys.len() <= 2300,
+            sys.len() <= 2600,
             "duplex system instruction should stay concise (got {} chars)",
             sys.len()
         );
         for phrase in [
             "skydive_act",
+            "camera_on",
+            "camera_off",
+            "screen_on",
+            "screen_off",
             "point_on_screen",
+            "real Mac screen",
+            "persist: true",
+            "clear: true",
             "draw",
             "run_desktop_task",
             "function_result",
@@ -214,6 +221,8 @@ mod tests {
                 assert_eq!(tool["parameters"]["properties"]["x"]["type"], "number");
                 assert_eq!(tool["parameters"]["properties"]["y"]["type"], "number");
                 assert_eq!(tool["parameters"]["properties"]["style"]["type"], "string");
+                assert_eq!(tool["parameters"]["properties"]["persist"]["type"], "boolean");
+                assert_eq!(tool["parameters"]["properties"]["clear"]["type"], "boolean");
             }
             if name == "skydive_act" {
                 assert_eq!(tool["parameters"]["properties"]["action"]["type"], "string");

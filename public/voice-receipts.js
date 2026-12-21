@@ -11,6 +11,7 @@ const outcomes = {
   inspected: 'Screen inspected',
   pointed: 'Highlighted on screen',
   annotated: 'Highlighted on screen',
+  cleared: 'Cleared screen highlight',
   acted: 'Direct action sent',
   research: 'Firecrawl sources ready',
   indexed: 'Firecrawl search only · Reviews unconfirmed',

@@ -291,6 +291,57 @@ async fn point_on_screen_normalizes_thousand_scale_strings_synonyms_defaults_and
     .unwrap();
     let (_, ev_fallback) = rx.try_recv().unwrap();
     assert_eq!(ev_fallback["style"], "circle");
+    assert_eq!(ev_fallback["persist"], false);
+}
+
+#[tokio::test]
+async fn point_on_screen_supports_persist_pinning_and_clear_without_coordinates() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel::<(String, Value)>();
+    let rt = Arc::new(
+        Runtime::new(
+            dir.path().into(),
+            Arc::new(DummyDriver),
+            Keys::default(),
+            Prefs {
+                voice: Speech::Gemini4,
+                embedding: false,
+                ..Prefs::default()
+            },
+            Arc::new(Network),
+            Arc::new(move |kind, payload| {
+                let _ = tx.send((kind.to_owned(), payload));
+            }),
+        )
+        .unwrap(),
+    );
+
+    let pinned = client_tool(
+        &rt,
+        "point_on_screen",
+        json!({"x": 500, "y": 500, "style": "circle", "label": "Keep me", "persist": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pinned,
+        json!({"shown": true, "label": "Keep me", "persist": true})
+    );
+    let (kind, ev) = rx.try_recv().unwrap();
+    assert_eq!(kind, "overlay_annotate");
+    assert_eq!(ev["ttl_ms"], 0);
+    assert_eq!(ev["persist"], true);
+    assert_eq!(ev["x"], 0.5);
+    assert_eq!(ev["y"], 0.5);
+    assert_eq!(ev["label"], "Keep me");
+
+    let cleared = client_tool(&rt, "point_on_screen", json!({"clear": true}))
+        .await
+        .unwrap();
+    assert_eq!(cleared, json!({"cleared": true}));
+    let (clear_kind, clear_ev) = rx.try_recv().unwrap();
+    assert_eq!(clear_kind, "overlay_clear");
+    assert_eq!(clear_ev, json!({}));
 }
 
 #[test]
@@ -642,4 +693,101 @@ async fn skydive_act_enforces_safety_modes_secrets_click_flash_and_last_opened_a
     // 7. Voice::trigger_screen_refresh returns false when no screen vision loop is running.
     let voice = Voice::default();
     assert!(!voice.trigger_screen_refresh());
+}
+
+#[tokio::test]
+async fn skydive_act_camera_and_screen_toggles_emit_vision_command_across_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(RecordingSkydiveDriver::default());
+    let (tx, mut rx) = mpsc::unbounded_channel::<(String, Value)>();
+    let rt = Arc::new(
+        Runtime::new(
+            dir.path().into(),
+            driver.clone(),
+            Keys::default(),
+            Prefs {
+                voice: Speech::Gemini4,
+                embedding: false,
+                ..Prefs::default()
+            },
+            Arc::new(Network),
+            Arc::new(move |kind, payload| {
+                let _ = tx.send((kind.to_owned(), payload));
+            }),
+        )
+        .unwrap(),
+    );
+
+    let cases = [
+        (Mode::Drive, "camera_on", "camera", true, "Turned camera on."),
+        (Mode::DryRun, "camera_off", "camera", false, "Turned camera off."),
+        (Mode::Guide, "screen_on", "screen", true, "Turned live screen on."),
+        (Mode::Background, "screen_off", "screen", false, "Turned live screen off."),
+        (Mode::Yolo, "screen_on", "screen", true, "Turned live screen on."),
+    ];
+    for (mode, action, source, enabled, detail) in cases {
+        *rt.mode.lock().unwrap() = mode;
+        let res = client_tool(&rt, "skydive_act", json!({"action": action}))
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["action"], action);
+        assert_eq!(res["detail"], detail);
+        let (kind, ev) = rx.try_recv().unwrap();
+        assert_eq!(kind, "vision_command");
+        assert_eq!(ev, json!({"source": source, "enabled": enabled}));
+    }
+    assert!(
+        driver.log.lock().unwrap().is_empty(),
+        "vision toggles must never dispatch OS input"
+    );
+}
+
+#[test]
+fn runtime_export_transcript_to_dir_creates_redacted_txt_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let downloads = tempfile::tempdir().unwrap();
+    let mut keys = Keys::default();
+    keys.redactor = Redactor::new(vec!["vision-secret-token-42".into()]);
+    let rt = Arc::new(
+        Runtime::new(
+            dir.path().into(),
+            Arc::new(DummyDriver),
+            keys,
+            Prefs {
+                voice: Speech::Gemini4,
+                embedding: false,
+                ..Prefs::default()
+            },
+            Arc::new(Network),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap(),
+    );
+    rt.store.log_voice(
+        &rt.secrets().redactor,
+        "call-1",
+        "user",
+        "transcript",
+        "Save this chat for chris@example.com with vision-secret-token-42",
+        json!({}),
+    );
+    rt.store.log_voice(
+        &rt.secrets().redactor,
+        "call-1",
+        "assistant",
+        "transcript",
+        "Saving your transcript now.",
+        json!({}),
+    );
+
+    let out = rt.export_transcript_to_dir(downloads.path()).unwrap();
+    assert_eq!(out["saved"], true);
+    assert_eq!(out["verified"], true);
+    assert_eq!(out["entries"], 2);
+    let written = std::fs::read_to_string(out["path"].as_str().unwrap()).unwrap();
+    assert!(written.contains("User: Save this chat for [address] with [private]"));
+    assert!(written.contains("Hover: Saving your transcript now."));
+    assert!(!written.contains("chris@example.com"));
+    assert!(!written.contains("vision-secret-token-42"));
 }

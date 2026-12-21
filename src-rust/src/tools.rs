@@ -19,12 +19,12 @@ pub const TOOLS:[(&str,&str,&str);8]=[
     ("pause_or_stop_agent","Immediately stop a desktop run. Use on any request to stop, pause or cancel.",""),
     (
         "point_on_screen",
-        "Draw a visible circle, box, highlight, or pointer arrow directly on the user's screen overlay without moving the cursor. Always call this tool whenever asked to draw around, circle, box, outline, highlight, show, or point to anything on screen.",
+        "Draw a visible circle, box, highlight, or pointer arrow directly on the user's real Mac screen overlay without moving the cursor, or clear existing screen drawings (clear: true). Pass persist: true to leave or pin the shape on screen until cleared. Always call this tool whenever asked to draw around, circle, box, outline, highlight, show, pin, point, or clear a screen drawing.",
         "",
     ),
     (
         "skydive_act",
-        "Execute a fast direct Mac action when Live Screen is on: click, double_click, right_click, type, key, scroll, open_app, or close_app on the active display.",
+        "Execute a fast direct Mac action when Live Screen is on (click, double_click, right_click, type, key, scroll, open_app, close_app) or toggle Hover's webcam or live screen share (camera_on, camera_off, screen_on, screen_off).",
         "",
     )
 ];
@@ -64,13 +64,13 @@ pub fn fish_tool(index: usize) -> Value {
             "type": "number",
             "minimum": 0.0,
             "maximum": 1.0,
-            "description": "Horizontal center of the target on screen (0.0 left to 1.0 right, or 0 to 1000 normalized units)."
+            "description": "Horizontal center of the target on screen (0.0 left to 1.0 right, or 0 to 1000 normalized units). Required unless clear is true."
         });
         props["y"] = json!({
             "type": "number",
             "minimum": 0.0,
             "maximum": 1.0,
-            "description": "Vertical center of the target on screen (0.0 top to 1.0 bottom, or 0 to 1000 normalized units)."
+            "description": "Vertical center of the target on screen (0.0 top to 1.0 bottom, or 0 to 1000 normalized units). Required unless clear is true."
         });
         props["w"] = json!({
             "type": "number",
@@ -95,14 +95,20 @@ pub fn fish_tool(index: usize) -> Value {
             "enum": ["circle", "arrow", "box"],
             "description": "Shape to draw on the screen overlay: 'circle', 'box', or 'arrow'."
         });
-        required.push("x");
-        required.push("y");
+        props["persist"] = json!({
+            "type": "boolean",
+            "description": "Optional boolean (default false). When true, keep or pin the drawn shape visible on screen until cleared."
+        });
+        props["clear"] = json!({
+            "type": "boolean",
+            "description": "Optional boolean (default false). When true, clear/remove any drawn shapes from the screen overlay (x and y are not required)."
+        });
     }
     if name == "skydive_act" {
         props["action"] = json!({
             "type": "string",
-            "enum": ["click", "double_click", "right_click", "type", "key", "scroll", "open_app", "close_app"],
-            "description": "Direct desktop action to execute: click, double_click, right_click, type, key, scroll, open_app, or close_app."
+            "enum": ["click", "double_click", "right_click", "type", "key", "scroll", "open_app", "close_app", "camera_on", "camera_off", "screen_on", "screen_off"],
+            "description": "Direct desktop action or Hover vision feed toggle: click, double_click, right_click, type, key, scroll, open_app, close_app, camera_on, camera_off, screen_on, or screen_off."
         });
         props["x"] = json!({
             "type": "number",
@@ -183,6 +189,7 @@ pub fn schema_for(name: &str) -> Value {
         .expect("Registered tool");
     fish_tool(i)["parameters"].clone()
 }
+#[derive(Debug, PartialEq)]
 struct PointAnnotation<'a> {
     x: f64,
     y: f64,
@@ -191,10 +198,30 @@ struct PointAnnotation<'a> {
     label: &'a str,
     style: &'a str,
     ttl_ms: u64,
+    persist: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum PointCommand<'a> {
+    Clear,
+    Annotate(PointAnnotation<'a>),
 }
 
 const DEFAULT_POINT_WIDTH: f64 = 0.12;
 const DEFAULT_POINT_HEIGHT: f64 = 0.10;
+
+fn parse_optional_bool(obj: &serde_json::Map<String, Value>, key: &str) -> Result<bool> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" | "" => Ok(false),
+            _ => bail!("Invalid tool input"),
+        },
+        _ => bail!("Invalid tool input"),
+    }
+}
 
 fn raw_coord(value: &Value) -> Result<f64> {
     let n = match value {
@@ -230,8 +257,12 @@ fn normalize_style(value: Option<&Value>) -> Result<&'static str> {
     })
 }
 
-fn parse_point_on_screen<'a>(args: &'a Value) -> Result<PointAnnotation<'a>> {
+fn parse_point_on_screen<'a>(args: &'a Value) -> Result<PointCommand<'a>> {
     let obj = args.as_object().context("Expected an argument object")?;
+    if parse_optional_bool(obj, "clear")? {
+        return Ok(PointCommand::Clear);
+    }
+    let persist = parse_optional_bool(obj, "persist")?;
     let raw_x = raw_coord(obj.get("x").context("Invalid tool input")?)?;
     let raw_y = raw_coord(obj.get("y").context("Invalid tool input")?)?;
     let thousand_scale = raw_x > 1.0 || raw_y > 1.0;
@@ -275,15 +306,16 @@ fn parse_point_on_screen<'a>(args: &'a Value) -> Result<PointAnnotation<'a>> {
             .context("Invalid tool input")?,
         _ => "",
     };
-    Ok(PointAnnotation {
+    Ok(PointCommand::Annotate(PointAnnotation {
         x,
         y,
         w,
         h,
         label,
         style,
-        ttl_ms: OVERLAY_ANNOTATE_TTL_MS,
-    })
+        ttl_ms: if persist { 0 } else { OVERLAY_ANNOTATE_TTL_MS },
+        persist,
+    }))
 }
 
 const DEFAULT_SCROLL_AMOUNT: i32 = 4;
@@ -313,6 +345,10 @@ enum SkydiveAction<'a> {
     CloseApp {
         app: Option<String>,
     },
+    VisionToggle {
+        source: &'static str,
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -330,6 +366,23 @@ impl<'a> SkydiveAct<'a> {
             SkydiveAction::Scroll { .. } => "scroll",
             SkydiveAction::OpenApp { .. } => "open_app",
             SkydiveAction::CloseApp { .. } => "close_app",
+            SkydiveAction::VisionToggle {
+                source: "camera",
+                enabled: true,
+            } => "camera_on",
+            SkydiveAction::VisionToggle {
+                source: "camera",
+                enabled: false,
+            } => "camera_off",
+            SkydiveAction::VisionToggle {
+                source: "screen",
+                enabled: true,
+            } => "screen_on",
+            SkydiveAction::VisionToggle {
+                source: "screen",
+                enabled: false,
+            } => "screen_off",
+            SkydiveAction::VisionToggle { .. } => "vision_toggle",
         }
     }
 
@@ -604,6 +657,30 @@ fn parse_skydive_act<'a>(args: &'a Value) -> Result<SkydiveAct<'a>> {
             };
             SkydiveAction::CloseApp { app }
         }
+        "camera_on" | "camera-on" | "enable_camera" | "start_camera" => {
+            SkydiveAction::VisionToggle {
+                source: "camera",
+                enabled: true,
+            }
+        }
+        "camera_off" | "camera-off" | "disable_camera" | "stop_camera" => {
+            SkydiveAction::VisionToggle {
+                source: "camera",
+                enabled: false,
+            }
+        }
+        "screen_on" | "screen-on" | "enable_screen" | "start_screen" | "live_screen_on" => {
+            SkydiveAction::VisionToggle {
+                source: "screen",
+                enabled: true,
+            }
+        }
+        "screen_off" | "screen-off" | "disable_screen" | "stop_screen" | "live_screen_off" => {
+            SkydiveAction::VisionToggle {
+                source: "screen",
+                enabled: false,
+            }
+        }
         _ => bail!("Invalid tool input"),
     };
     Ok(SkydiveAct { action, label })
@@ -641,12 +718,22 @@ fn describe_skydive_act(act: &SkydiveAct<'_>, resolved_app: Option<&str>) -> Str
                 .unwrap_or("last opened app");
             format!("Close {name}")
         }
+        SkydiveAction::VisionToggle { source, enabled } => match (*source, *enabled) {
+            ("camera", true) => "Turn camera on".into(),
+            ("camera", false) => "Turn camera off".into(),
+            ("screen", true) => "Turn live screen on".into(),
+            ("screen", false) => "Turn live screen off".into(),
+            _ => "Update vision feed".into(),
+        },
     }
 }
 
 pub fn argument<'a>(name: &str, args: &'a Value) -> Result<&'a str> {
     if name == "point_on_screen" {
-        return Ok(parse_point_on_screen(args)?.label);
+        return Ok(match parse_point_on_screen(args)? {
+            PointCommand::Clear => "",
+            PointCommand::Annotate(ann) => ann.label,
+        });
     }
     if name == "skydive_act" {
         return Ok(parse_skydive_act(args)?.primary_text());
@@ -734,23 +821,33 @@ pub(crate) async fn client_tool_in_call(
             }
             out
         }
-        "point_on_screen" => {
-            let ann = parse_point_on_screen(&args)?;
-            let label = rt.secrets().redactor.display(ann.label);
-            rt.event(
-                "overlay_annotate",
-                json!({
-                    "x": ann.x,
-                    "y": ann.y,
-                    "w": ann.w,
-                    "h": ann.h,
-                    "label": label,
-                    "style": ann.style,
-                    "ttl_ms": ann.ttl_ms,
-                }),
-            );
-            json!({"shown": true, "label": label})
-        }
+        "point_on_screen" => match parse_point_on_screen(&args)? {
+            PointCommand::Clear => {
+                rt.event("overlay_clear", json!({}));
+                json!({"cleared": true})
+            }
+            PointCommand::Annotate(ann) => {
+                let label = rt.secrets().redactor.display(ann.label);
+                rt.event(
+                    "overlay_annotate",
+                    json!({
+                        "x": ann.x,
+                        "y": ann.y,
+                        "w": ann.w,
+                        "h": ann.h,
+                        "label": label,
+                        "style": ann.style,
+                        "ttl_ms": ann.ttl_ms,
+                        "persist": ann.persist,
+                    }),
+                );
+                if ann.persist {
+                    json!({"shown": true, "label": label, "persist": true})
+                } else {
+                    json!({"shown": true, "label": label})
+                }
+            }
+        },
         "skydive_act" => execute_skydive_act(rt, &args, chat).await?,
         _ => bail!("Unsupported tool"),
     };
@@ -782,8 +879,33 @@ async fn execute_skydive_act(
         _ => {}
     }
 
-    let mode = *rt.mode.lock().unwrap();
     let action_name = act.action_name();
+    if let SkydiveAction::VisionToggle { source, enabled } = act.action {
+        rt.event(
+            "vision_command",
+            json!({
+                "source": source,
+                "enabled": enabled,
+            }),
+        );
+        let detail = match (source, enabled) {
+            ("camera", true) => "Turned camera on.",
+            ("camera", false) => "Turned camera off.",
+            ("screen", true) => "Turned live screen on.",
+            ("screen", false) => "Turned live screen off.",
+            _ => "Updated vision feed.",
+        };
+        return Ok(json!({
+            "ok": true,
+            "action": action_name,
+            "source": source,
+            "enabled": enabled,
+            "detail": detail,
+            "message": detail,
+        }));
+    }
+
+    let mode = *rt.mode.lock().unwrap();
     match mode {
         Mode::Background => bail!("Desktop control is paused in Background mode"),
         Mode::DryRun | Mode::Guide => {
@@ -805,6 +927,7 @@ async fn execute_skydive_act(
                         "label": summary,
                         "style": "circle",
                         "ttl_ms": SKYDIVE_PREVIEW_TTL_MS,
+                        "persist": false,
                     }),
                 );
             }
@@ -874,6 +997,7 @@ async fn execute_skydive_act(
                     "label": label_clean,
                     "style": "circle",
                     "ttl_ms": SKYDIVE_CLICK_FLASH_TTL_MS,
+                    "persist": false,
                 }),
             );
             let msg = if label_clean.is_empty() {
@@ -985,6 +1109,7 @@ async fn execute_skydive_act(
                 "message": message,
             }))
         }
+        SkydiveAction::VisionToggle { .. } => unreachable!("handled before mode checks"),
     }
 }
 
@@ -1114,9 +1239,11 @@ mod tests {
             .unwrap();
         let fish = fish_tool(index);
         assert_eq!(fish["parameters"]["additionalProperties"], false);
-        assert_eq!(fish["parameters"]["required"], json!(["x", "y"]));
+        assert_eq!(fish["parameters"]["required"], json!([]));
         assert_eq!(fish["parameters"]["properties"]["x"]["type"], "number");
         assert_eq!(fish["parameters"]["properties"]["style"]["enum"], json!(["circle", "arrow", "box"]));
+        assert_eq!(fish["parameters"]["properties"]["persist"]["type"], "boolean");
+        assert_eq!(fish["parameters"]["properties"]["clear"]["type"], "boolean");
 
         let gem = gemini_function(index);
         assert_eq!(gem["parameters"]["properties"]["x"]["type"], "NUMBER");
@@ -1125,7 +1252,9 @@ mod tests {
         assert_eq!(gem["parameters"]["properties"]["h"]["type"], "NUMBER");
         assert_eq!(gem["parameters"]["properties"]["label"]["type"], "STRING");
         assert_eq!(gem["parameters"]["properties"]["style"]["type"], "STRING");
-        for key in ["x", "y", "w", "h", "label", "style"] {
+        assert_eq!(gem["parameters"]["properties"]["persist"]["type"], "BOOLEAN");
+        assert_eq!(gem["parameters"]["properties"]["clear"]["type"], "BOOLEAN");
+        for key in ["x", "y", "w", "h", "label", "style", "persist", "clear"] {
             assert!(
                 gem["parameters"]["properties"][key]["description"]
                     .as_str()
@@ -1146,6 +1275,14 @@ mod tests {
             argument("point_on_screen", &json!({"x": 0.0, "y": 1.0})).unwrap(),
             ""
         );
+        assert_eq!(
+            argument("point_on_screen", &json!({"clear": true})).unwrap(),
+            ""
+        );
+        assert_eq!(
+            parse_point_on_screen(&json!({"clear": true})).unwrap(),
+            PointCommand::Clear
+        );
         // Tolerant 0..=1000 normalization, numeric strings, style synonyms, defaults, and extra keys.
         let thousand = json!({
             "x": "500",
@@ -1157,32 +1294,51 @@ mod tests {
             "duration": 3000,
             "label": "Header"
         });
-        let ann = parse_point_on_screen(&thousand).unwrap();
+        let PointCommand::Annotate(ann) = parse_point_on_screen(&thousand).unwrap() else {
+            panic!("expected annotation");
+        };
         assert_eq!(ann.x, 0.5);
         assert_eq!(ann.y, 0.25);
         assert!((ann.w - 0.12).abs() < 1e-9);
         assert!((ann.h - 0.08).abs() < 1e-9);
         assert_eq!(ann.style, "box");
         assert_eq!(ann.label, "Header");
+        assert!(!ann.persist);
+        assert_eq!(ann.ttl_ms, OVERLAY_ANNOTATE_TTL_MS);
+
+        let pinned_args = json!({"x": 0.5, "y": 0.5, "style": "circle", "persist": true, "label": "Keep"});
+        let PointCommand::Annotate(pinned) = parse_point_on_screen(&pinned_args).unwrap() else {
+            panic!("expected pinned annotation");
+        };
+        assert!(pinned.persist);
+        assert_eq!(pinned.ttl_ms, 0);
 
         let ring_args = json!({"x": "0.5", "y": "0.5", "style": "ring"});
-        let defaulted = parse_point_on_screen(&ring_args).unwrap();
+        let PointCommand::Annotate(defaulted) = parse_point_on_screen(&ring_args).unwrap() else {
+            panic!("expected annotation");
+        };
         assert_eq!(defaulted.style, "circle");
         assert_eq!(defaulted.w, DEFAULT_POINT_WIDTH);
         assert_eq!(defaulted.h, DEFAULT_POINT_HEIGHT);
 
         let fallback_args = json!({"x": 0.5, "y": 0.5, "style": "star"});
-        let fallback_style = parse_point_on_screen(&fallback_args).unwrap();
+        let PointCommand::Annotate(fallback_style) = parse_point_on_screen(&fallback_args).unwrap()
+        else {
+            panic!("expected annotation");
+        };
         assert_eq!(fallback_style.style, "circle");
 
         for bad in [
             json!({"x": -0.01, "y": 0.5}),
             json!({"x": 0.5, "y": 1000.1}),
             json!({"x": 0.5}),
+            json!({"clear": false}),
             json!({"x": "not-a-number", "y": 0.5}),
             json!({"x": 0.5, "y": 0.5, "w": 1001}),
             json!({"x": 0.5, "y": 0.5, "h": -1}),
             json!({"x": 0.5, "y": 0.5, "style": 42}),
+            json!({"x": 0.5, "y": 0.5, "persist": 42}),
+            json!({"clear": 123}),
             json!({"x": 0.5, "y": 0.5, "label": "bad\nline"}),
         ] {
             assert!(argument("point_on_screen", &bad).is_err(), "{bad}");
@@ -1280,6 +1436,33 @@ mod tests {
         let close_last_val = json!({"action": "close_app", "app": "last"});
         let close_last = parse_skydive_act(&close_last_val).unwrap();
         assert_eq!(close_last.action, SkydiveAction::CloseApp { app: None });
+
+        for (raw, expected_source, expected_enabled, expected_name) in [
+            ("camera_on", "camera", true, "camera_on"),
+            ("camera_off", "camera", false, "camera_off"),
+            ("screen_on", "screen", true, "screen_on"),
+            ("screen_off", "screen", false, "screen_off"),
+        ] {
+            let val = json!({"action": raw});
+            let parsed = parse_skydive_act(&val).unwrap();
+            assert_eq!(
+                parsed.action,
+                SkydiveAction::VisionToggle {
+                    source: expected_source,
+                    enabled: expected_enabled
+                }
+            );
+            assert_eq!(parsed.action_name(), expected_name);
+        }
+        let action_enum = fish["parameters"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        for name in ["camera_on", "camera_off", "screen_on", "screen_off"] {
+            assert!(
+                action_enum.iter().any(|v| v == name),
+                "missing {name} in skydive_act enum"
+            );
+        }
 
         for bad in [
             json!({}),
