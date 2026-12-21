@@ -16,7 +16,11 @@ pub const TOOLS:[(&str,&str,&str);7]=[
     ("recall_memory","Find a fact the user explicitly asks to recall from local memory.","query"),
     ("save_memory","Save a short non-sensitive fact when explicitly asked.","fact"),
     ("pause_or_stop_agent","Immediately stop a desktop run. Use on any request to stop, pause or cancel.",""),
-    ("point_on_screen","Visually highlight, circle, box, or point to an item on the user's screen using normalized 0.0 to 1.0 coordinates without moving the cursor.","")
+    (
+        "point_on_screen",
+        "Draw a visible circle, box, highlight, or pointer arrow directly on the user's screen overlay without moving the cursor. Always call this tool whenever asked to draw around, circle, box, outline, highlight, show, or point to anything on screen.",
+        "",
+    )
 ];
 pub const OVERLAY_ANNOTATE_TTL_MS: u64 = 5500;
 pub fn fish_tool(index: usize) -> Value {
@@ -31,12 +35,41 @@ pub fn fish_tool(index: usize) -> Value {
         props["mode"] = json!({"type":"string","enum":["search","scrape","dataset"]})
     }
     if name == "point_on_screen" {
-        props["x"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
-        props["y"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
-        props["w"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
-        props["h"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
-        props["label"] = json!({"type":"string","minLength":1,"maxLength":120});
-        props["style"] = json!({"type":"string","enum":["circle","arrow","box"]});
+        props["x"] = json!({
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "description": "Horizontal center of the target on screen (0.0 left to 1.0 right, or 0 to 1000 normalized units)."
+        });
+        props["y"] = json!({
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "description": "Vertical center of the target on screen (0.0 top to 1.0 bottom, or 0 to 1000 normalized units)."
+        });
+        props["w"] = json!({
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "description": "Optional width of the circle or box (0.0 to 1.0 of screen width, or 0 to 1000). Defaults to a visible size if omitted."
+        });
+        props["h"] = json!({
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "description": "Optional height of the circle or box (0.0 to 1.0 of screen height, or 0 to 1000). Defaults to a visible size if omitted."
+        });
+        props["label"] = json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "description": "Optional short label shown next to the drawn shape on the screen overlay."
+        });
+        props["style"] = json!({
+            "type": "string",
+            "enum": ["circle", "arrow", "box"],
+            "description": "Shape to draw on the screen overlay: 'circle', 'box', or 'arrow'."
+        });
         required.push("x");
         required.push("y");
     }
@@ -57,7 +90,7 @@ pub fn gemini_function(index: usize) -> Value {
         value
             .as_object_mut()
             .unwrap()
-            .retain(|k, _| k == "type" || k == "enum");
+            .retain(|k, _| matches!(k.as_str(), "type" | "enum" | "description"));
     }
     json!({"name":tool["name"],"description":tool["description"],"parameters":{
         "type":"OBJECT","properties":properties,"required":tool["parameters"]["required"]
@@ -80,29 +113,76 @@ struct PointAnnotation<'a> {
     ttl_ms: u64,
 }
 
-fn normalized_coord(value: &Value) -> Result<f64> {
-    let n = value.as_f64().context("Invalid tool input")?;
-    ensure!(n.is_finite() && (0.0..=1.0).contains(&n), "Invalid tool input");
+const DEFAULT_POINT_WIDTH: f64 = 0.12;
+const DEFAULT_POINT_HEIGHT: f64 = 0.10;
+
+fn raw_coord(value: &Value) -> Result<f64> {
+    let n = match value {
+        Value::Number(num) => num.as_f64().context("Invalid tool input")?,
+        Value::String(text) => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .context("Invalid tool input")?,
+        _ => bail!("Invalid tool input"),
+    };
+    ensure!(
+        n.is_finite() && (0.0..=1000.0).contains(&n),
+        "Invalid tool input"
+    );
     Ok(n)
+}
+
+fn normalize_style(value: Option<&Value>) -> Result<&'static str> {
+    let Some(v) = value.filter(|v| !v.is_null()) else {
+        return Ok("circle");
+    };
+    let s = v.as_str().context("Invalid tool input")?.trim();
+    ensure!(
+        s.chars().count() <= 64 && !s.chars().any(|c| c.is_control()),
+        "Invalid tool input"
+    );
+    Ok(match s.to_ascii_lowercase().as_str() {
+        "circle" | "ring" | "oval" | "ellipse" | "round" => "circle",
+        "box" | "rect" | "rectangle" | "square" | "outline" | "highlight" | "frame" => "box",
+        "arrow" | "pointer" | "point" | "line" => "arrow",
+        _ => "circle",
+    })
 }
 
 fn parse_point_on_screen<'a>(args: &'a Value) -> Result<PointAnnotation<'a>> {
     let obj = args.as_object().context("Expected an argument object")?;
-    ensure!(
-        obj.keys()
-            .all(|k| matches!(k.as_str(), "x" | "y" | "w" | "h" | "label" | "style")),
-        "Unexpected tool argument"
-    );
-    let x = normalized_coord(obj.get("x").context("Invalid tool input")?)?;
-    let y = normalized_coord(obj.get("y").context("Invalid tool input")?)?;
-    let w = match obj.get("w") {
-        Some(v) if !v.is_null() => normalized_coord(v)?,
-        _ => 0.0,
+    let raw_x = raw_coord(obj.get("x").context("Invalid tool input")?)?;
+    let raw_y = raw_coord(obj.get("y").context("Invalid tool input")?)?;
+    let thousand_scale = raw_x > 1.0 || raw_y > 1.0;
+    let x = if thousand_scale { raw_x / 1000.0 } else { raw_x };
+    let y = if thousand_scale { raw_y / 1000.0 } else { raw_y };
+    let raw_w = match obj.get("w") {
+        Some(v) if !v.is_null() => Some(raw_coord(v)?),
+        _ => None,
     };
-    let h = match obj.get("h") {
-        Some(v) if !v.is_null() => normalized_coord(v)?,
-        _ => 0.0,
+    let raw_h = match obj.get("h") {
+        Some(v) if !v.is_null() => Some(raw_coord(v)?),
+        _ => None,
     };
+    let size_thousand_scale = thousand_scale
+        || raw_w.is_some_and(|v| v > 1.0)
+        || raw_h.is_some_and(|v| v > 1.0);
+    let style_value = obj
+        .get("style")
+        .filter(|v| !v.is_null())
+        .or_else(|| obj.get("shape").filter(|v| v.is_string()));
+    let style = normalize_style(style_value)?;
+    let mut w = raw_w.map_or(0.0, |v| if size_thousand_scale { v / 1000.0 } else { v });
+    let mut h = raw_h.map_or(0.0, |v| if size_thousand_scale { v / 1000.0 } else { v });
+    if matches!(style, "circle" | "box") {
+        if w <= 0.0 {
+            w = DEFAULT_POINT_WIDTH;
+        }
+        if h <= 0.0 {
+            h = DEFAULT_POINT_HEIGHT;
+        }
+    }
     let label = match obj.get("label") {
         Some(v) if !v.is_null() => v
             .as_str()
@@ -114,14 +194,6 @@ fn parse_point_on_screen<'a>(args: &'a Value) -> Result<PointAnnotation<'a>> {
             })
             .context("Invalid tool input")?,
         _ => "",
-    };
-    let style = match obj.get("style") {
-        Some(v) if !v.is_null() => {
-            let s = v.as_str().context("Invalid tool input")?;
-            ensure!(matches!(s, "circle" | "arrow" | "box"), "Invalid tool input");
-            s
-        }
-        _ => "circle",
     };
     Ok(PointAnnotation {
         x,
@@ -369,6 +441,14 @@ mod tests {
         assert_eq!(gem["parameters"]["properties"]["h"]["type"], "NUMBER");
         assert_eq!(gem["parameters"]["properties"]["label"]["type"], "STRING");
         assert_eq!(gem["parameters"]["properties"]["style"]["type"], "STRING");
+        for key in ["x", "y", "w", "h", "label", "style"] {
+            assert!(
+                gem["parameters"]["properties"][key]["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.is_empty()),
+                "missing description for {key}"
+            );
+        }
 
         assert_eq!(
             argument(
@@ -382,14 +462,43 @@ mod tests {
             argument("point_on_screen", &json!({"x": 0.0, "y": 1.0})).unwrap(),
             ""
         );
+        // Tolerant 0..=1000 normalization, numeric strings, style synonyms, defaults, and extra keys.
+        let thousand = json!({
+            "x": "500",
+            "y": 250,
+            "w": "120",
+            "h": 80,
+            "style": "rectangle",
+            "color": "red",
+            "duration": 3000,
+            "label": "Header"
+        });
+        let ann = parse_point_on_screen(&thousand).unwrap();
+        assert_eq!(ann.x, 0.5);
+        assert_eq!(ann.y, 0.25);
+        assert!((ann.w - 0.12).abs() < 1e-9);
+        assert!((ann.h - 0.08).abs() < 1e-9);
+        assert_eq!(ann.style, "box");
+        assert_eq!(ann.label, "Header");
+
+        let ring_args = json!({"x": "0.5", "y": "0.5", "style": "ring"});
+        let defaulted = parse_point_on_screen(&ring_args).unwrap();
+        assert_eq!(defaulted.style, "circle");
+        assert_eq!(defaulted.w, DEFAULT_POINT_WIDTH);
+        assert_eq!(defaulted.h, DEFAULT_POINT_HEIGHT);
+
+        let fallback_args = json!({"x": 0.5, "y": 0.5, "style": "star"});
+        let fallback_style = parse_point_on_screen(&fallback_args).unwrap();
+        assert_eq!(fallback_style.style, "circle");
+
         for bad in [
             json!({"x": -0.01, "y": 0.5}),
-            json!({"x": 0.5, "y": 1.01}),
+            json!({"x": 0.5, "y": 1000.1}),
             json!({"x": 0.5}),
-            json!({"x": "0.5", "y": 0.5}),
-            json!({"x": 0.5, "y": 0.5, "w": 1.2}),
-            json!({"x": 0.5, "y": 0.5, "style": "star"}),
-            json!({"x": 0.5, "y": 0.5, "extra": true}),
+            json!({"x": "not-a-number", "y": 0.5}),
+            json!({"x": 0.5, "y": 0.5, "w": 1001}),
+            json!({"x": 0.5, "y": 0.5, "h": -1}),
+            json!({"x": 0.5, "y": 0.5, "style": 42}),
             json!({"x": 0.5, "y": 0.5, "label": "bad\nline"}),
         ] {
             assert!(argument("point_on_screen", &bad).is_err(), "{bad}");

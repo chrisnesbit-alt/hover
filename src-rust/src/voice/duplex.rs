@@ -166,6 +166,9 @@ mod tests {
         let config = configuration("Aoede");
         assert_eq!(config["store"], false);
         assert_eq!(config["model"], "gemini-live-duplex-1");
+        let sys = config["system_instruction"].as_str().unwrap();
+        assert!(sys.contains("point_on_screen"));
+        assert!(sys.contains("draw"));
         let funcs = config["tools"].as_array().unwrap();
         assert_eq!(funcs.len(), tools::TOOLS.len());
         for (tool, (name, _, _)) in funcs.iter().zip(tools::TOOLS) {
@@ -179,6 +182,14 @@ mod tests {
                 assert_eq!(tool["parameters"]["properties"]["x"]["type"], "number");
                 assert_eq!(tool["parameters"]["properties"]["y"]["type"], "number");
                 assert_eq!(tool["parameters"]["properties"]["style"]["type"], "string");
+                for key in ["x", "y", "w", "h", "label", "style"] {
+                    assert!(
+                        tool["parameters"]["properties"][key]["description"]
+                            .as_str()
+                            .is_some_and(|d| !d.is_empty()),
+                        "missing duplex description for {key}"
+                    );
+                }
             }
         }
     }

@@ -24,7 +24,15 @@ import {
   clockNames,
 } from './layout.js'
 import { Conversation } from './audio.js'
-import { VisionSession } from './vision.js'
+import {
+  COMPACT_PILL_HEIGHT,
+  COMPACT_PIP_HEIGHT,
+  COMPACT_PIP_MIN_WIDTH,
+  MAX_PREVIEW_B64_CHARS,
+  VisionSession,
+  compactPillSize,
+  triggerVisionSource,
+} from './vision.js'
 import { voiceLine, reviseSpeech, finishSpeech } from './voice-receipts.js'
 import { consoleUI } from './console.js'
 import { renderMarkdown } from './markdown.js'
@@ -54,6 +62,7 @@ let noticeTimer,
   voiceUI,
   muted = false,
   visionState = { camera: false, screen: false, shielded: false, reason: '' },
+  consoleVisionPreviewState = { jpeg: '', camera: false, screen: false, shielded: false, reason: '' },
   overlayAnnotations = [],
   overlayTakeoverTimer = null,
   overlayNextId = 1,
@@ -77,6 +86,7 @@ let noticeTimer,
   restTimer,
   foldTimer,
   lastPillWidth = 0,
+  lastPillHeight = 0,
   fitFrame = 0,
   draftFrame = 0,
   draftHeight = 52,
@@ -119,11 +129,17 @@ function fitPill() {
       return sum + (w ? w + 3 : 0)
     }, 0)
     const waveWidth = $('.wave').offsetWidth
-    const width = Math.max(100, Math.min(392, Math.ceil((label + buttons + (waveWidth ? waveWidth + 7 : 0) + 26) / 2) * 2))
-    if (width === lastPillWidth) return
+    const pipVisible = !!$('#vision-pip') && !$('#vision-pip').hidden
+    const { width, height } = compactPillSize(
+      label + buttons + (waveWidth ? waveWidth + 7 : 0) + 26,
+      pipVisible,
+    )
+    if (width === lastPillWidth && height === lastPillHeight) return
     lastPillWidth = width
-    send('resize_widget', { view: 'compact', width }).catch(() => {
+    lastPillHeight = height
+    send('resize_widget', { view: 'compact', width, height }).catch(() => {
       lastPillWidth = 0
+      lastPillHeight = 0
     })
   })
 }
@@ -202,6 +218,7 @@ function setWidgetView(next, native = false) {
   $('#widget-drawer').hidden = !expanded
   $('.feed-toggle').setAttribute('aria-pressed', String(expanded))
   lastPillWidth = 0
+  lastPillHeight = 0
   draftHeight = 52
   draftWidth = 0
   if (next === 'compact' || resting || bar) {
@@ -219,12 +236,20 @@ function setWidgetView(next, native = false) {
   }
   // Runtime view events follow the corresponding native window resize.
   if (native) fitDraft()
-  else
-    send('resize_widget', { view: next }).then(fitDraft).catch(() => {
+  else {
+    const pipVisible = next === 'compact' && !!$('#vision-pip') && !$('#vision-pip').hidden
+    const resizePayload =
+      next === 'compact'
+        ? pipVisible
+          ? { view: 'compact', width: COMPACT_PIP_MIN_WIDTH, height: COMPACT_PIP_HEIGHT }
+          : { view: 'compact', height: COMPACT_PILL_HEIGHT }
+        : { view: next }
+    send('resize_widget', resizePayload).then(fitDraft).catch(() => {
       if (widgetView !== next) return
       setWidgetView(previous, true)
       notify('Could not resize controls. Open the console for details.', true)
     })
+  }
 }
 function scrollToReply() {
   if (widgetView !== 'expanded') return
@@ -287,6 +312,7 @@ function minimizeForTask(activity) {
   compactError = false
   permissionIssue = ''
   lastPillWidth = 0
+  lastPillHeight = 0
   setWidgetView('compact', true)
   workStatus(activity)
 }
@@ -337,6 +363,7 @@ function renderWidgetVisionPreview(preview = {}) {
   const pip = $('#vision-pip')
   if (!pip) return
   const active = !!(preview.camera || preview.screen)
+  const wasHidden = pip.hidden
   pip.hidden = !active
   $('.instrument')?.classList.toggle('has-vision', active)
   pip.classList.toggle('dual', !!(preview.camera && preview.screen && !preview.shielded))
@@ -344,11 +371,26 @@ function renderWidgetVisionPreview(preview = {}) {
   const video = $('#vision-cam-video')
   if (video) {
     if (preview.camera && preview.stream) {
-      if (video.srcObject !== preview.stream) video.srcObject = preview.stream
+      video.muted = true
+      video.playsInline = true
+      video.autoplay = true
+      if (video.srcObject !== preview.stream) {
+        video.srcObject = preview.stream
+        video.addEventListener?.(
+          'loadedmetadata',
+          () => {
+            if (video.srcObject === preview.stream && video.paused) video.play?.().catch?.(() => {})
+          },
+          { once: true },
+        )
+      }
       video.hidden = false
       video.play?.().catch?.(() => {})
     } else {
-      if (video.srcObject) video.srcObject = null
+      if (video.srcObject) {
+        video.pause?.()
+        video.srcObject = null
+      }
       video.hidden = true
     }
   }
@@ -375,14 +417,80 @@ function renderWidgetVisionPreview(preview = {}) {
   }
   const label = $('#vision-pip-label')
   if (label) label.textContent = visionSummaryLabel(preview) || 'Live Vision'
+  if (widgetView === 'compact' && (wasHidden !== pip.hidden || active)) fitPill()
+}
+function renderConsoleVisionPreview() {
+  if (!main) return
+  const card = $('#console-vision-preview')
+  if (!card) return
+  const active = connected && !!(visionState.camera || visionState.screen)
+  card.hidden = !active
+  const img = $('#console-vision-img')
+  const placeholder = $('#console-vision-placeholder')
+  const placeholderText = $('#console-vision-placeholder-text')
+  const shield = $('#console-vision-shield')
+  const shieldReason = $('#console-vision-shield-reason')
+  const shieldChip = $('#console-vision-shield-chip')
+  if (!active) {
+    if (img) {
+      img.removeAttribute('src')
+      img.hidden = true
+    }
+    if (placeholder) placeholder.hidden = true
+    if (shield) shield.hidden = true
+    if (shieldChip) shieldChip.hidden = true
+    return
+  }
+  const shielded = !!(visionState.screen && visionState.shielded)
+  const screenOnlyShielded = shielded && !visionState.camera
+  const dualShielded = shielded && visionState.camera
+  const jpeg = !screenOnlyShielded ? consoleVisionPreviewState.jpeg : ''
+  card.classList.toggle('shielded', shielded)
+  card.classList.toggle('dual', !!(visionState.camera && visionState.screen && !shielded))
+  if (img) {
+    if (jpeg) {
+      const nextSrc = 'data:image/jpeg;base64,' + jpeg
+      if (img.getAttribute('src') !== nextSrc) img.src = nextSrc
+      img.hidden = false
+    } else {
+      img.removeAttribute('src')
+      img.hidden = true
+    }
+  }
+  if (shield) {
+    shield.hidden = !screenOnlyShielded
+    if (shieldReason) shieldReason.textContent = plain(visionState.reason || 'Private window hidden')
+  }
+  if (shieldChip) {
+    shieldChip.hidden = !dualShielded
+    shieldChip.title = plain(visionState.reason || 'Private window hidden')
+  }
+  if (placeholder) {
+    placeholder.hidden = !!jpeg || screenOnlyShielded
+    if (placeholderText) {
+      placeholderText.textContent =
+        visionState.camera && visionState.screen
+          ? 'Starting camera & screen…'
+          : visionState.camera
+            ? 'Starting camera…'
+            : 'Starting screen preview…'
+    }
+  }
+  const label = $('#console-vision-preview-label')
+  if (label) label.textContent = visionSummaryLabel(visionState) || 'Live Vision'
+  const glyph = $('#console-vision-preview-icon')
+  if (glyph) {
+    glyph.innerHTML = icon(shielded ? 'shield-check' : visionState.camera ? 'video-camera' : 'monitor-play')
+  }
 }
 function renderConsoleVisionPill() {
   if (!main) return
   const pill = $('#console-vision-pill')
   if (!pill) return
+  const previewCard = $('#console-vision-preview')
   const active = connected && !!(visionState.camera || visionState.screen)
-  pill.hidden = !active
-  if (!active) return
+  pill.hidden = !active || !!previewCard
+  if (pill.hidden) return
   const shielded = !!(visionState.screen && visionState.shielded)
   pill.classList.toggle('shielded', shielded)
   const label = $('#console-vision-label')
@@ -563,18 +671,32 @@ function showOverlayTakeover(message = "You're in control") {
   }, 2000)
 }
 async function toggleVision(source) {
+  if (preferenceChange) await preferenceChange
   if (floating) {
-    if (!voice?.open || !voice?.ready) throw Error('Start a voice session first.')
-    if (!visionVoice(state?.prefs?.voice)) throw Error('Live vision requires Gemini Live or Gemini Live Duplex.')
-    vision.attach(voice.id)
-    if (source === 'camera') await vision.setCamera(!vision.camera)
-    else if (source === 'screen') await vision.setScreen(!vision.screen)
-    else if (source === 'stop') await vision.stop()
+    await triggerVisionSource({
+      source,
+      service: state?.prefs?.voice,
+      localOnly: !!state?.prefs?.local_only,
+      voice,
+      vision,
+      startVoice: toggleVoice,
+    })
     renderStatus()
     return
   }
-  if (!connected) throw Error('Start a voice session first.')
+  if (source === 'stop') {
+    if (connected) await send('vision_toggle', { source })
+    return
+  }
+  if (state?.prefs?.local_only) throw Error('Device only keeps live video off.')
   if (!visionVoice(state?.prefs?.voice)) throw Error('Live vision requires Gemini Live or Gemini Live Duplex.')
+  if (!connected) {
+    if (!state?.keys?.google) {
+      await voiceUI.choose()
+      return
+    }
+    await send('voice_toggle')
+  }
   await send('vision_toggle', { source })
 }
 let feedFrame = 0,
@@ -1024,6 +1146,7 @@ function renderStatus() {
       : 'Screen off'
     $('.voice-screen-link span').textContent = $('#model-state').textContent
     for (const link of all('.screen-link')) link.classList.toggle('sharing', !!state.prefs.screen)
+    renderConsoleVisionPreview()
     renderConsoleVisionPill()
   }
   voiceUI?.update()
@@ -1586,6 +1709,7 @@ function event(kind, payload) {
         voiceSession = ''
         voiceText = ''
         visionState = { camera: false, screen: false, shielded: false, reason: '' }
+        consoleVisionPreviewState = { jpeg: '', camera: false, screen: false, shielded: false, reason: '' }
       }
       statusStep = ''
       if (state) {
@@ -1604,6 +1728,7 @@ function event(kind, payload) {
       clearTimeout(restTimer)
       if (payload.view === 'compact') {
         lastPillWidth = 0
+        lastPillHeight = 0
         setWidgetView('compact', true)
         fitPill()
       } else {
@@ -1648,11 +1773,53 @@ function event(kind, payload) {
         shielded: !!payload.shielded,
         reason: payload.reason || '',
       }
+      if (main) {
+        const active = !!(visionState.camera || visionState.screen)
+        const screenOnlyShielded = !!(visionState.screen && visionState.shielded && !visionState.camera)
+        consoleVisionPreviewState = {
+          jpeg: active && !screenOnlyShielded ? consoleVisionPreviewState.jpeg : '',
+          camera: visionState.camera,
+          screen: visionState.screen,
+          shielded: visionState.shielded,
+          reason: visionState.reason,
+        }
+      }
       if (floating && vision && payload.screen === false && vision.screen) {
         void vision.setScreen(false)
       }
       renderStatus()
       break
+    case 'vision_preview': {
+      if (!main) break
+      if (payload.id && voiceSession && payload.id !== voiceSession) break
+      const active = !!(payload.camera || payload.screen)
+      const shielded = !!(payload.screen && payload.shielded)
+      const screenOnlyShielded = shielded && !payload.camera
+      const jpeg =
+        active &&
+        !screenOnlyShielded &&
+        typeof payload.jpeg === 'string' &&
+        payload.jpeg.length <= MAX_PREVIEW_B64_CHARS
+          ? payload.jpeg
+          : ''
+      visionState = {
+        camera: !!payload.camera,
+        screen: !!payload.screen,
+        shielded,
+        reason: payload.reason !== undefined ? String(payload.reason || '') : visionState.reason,
+      }
+      consoleVisionPreviewState = {
+        jpeg,
+        camera: visionState.camera,
+        screen: visionState.screen,
+        shielded: visionState.shielded,
+        reason: visionState.reason,
+      }
+      renderConsoleVisionPreview()
+      renderConsoleVisionPill()
+      voiceUI?.update()
+      break
+    }
     case 'voice_toggle':
       if (floating) {
         const reqId = payload.reqId
@@ -1685,6 +1852,7 @@ function event(kind, payload) {
         inputLevel = outputLevel = 0
         voiceBands = {}
         visionState = { camera: false, screen: false, shielded: false, reason: '' }
+        consoleVisionPreviewState = { jpeg: '', camera: false, screen: false, shielded: false, reason: '' }
       }
       renderStatus()
       break
@@ -1692,6 +1860,7 @@ function event(kind, payload) {
       if (floating && voice?.open && (!payload.id || payload.id === voice.id)) {
         voice.nudgeDirect?.()
         voiceUI?.sampleMeter()
+        if (vision && (vision.camera || vision.screen)) void vision.tick()
       }
       break
     case 'voice_meter':

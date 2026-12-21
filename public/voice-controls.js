@@ -25,6 +25,8 @@ const builtInFish = [
 ]
 const fishId = (id) => /^[0-9a-f]{32}$/i.test(id || '')
 export const fishService = (service) => service === 'fish' || service === 'fish_realtime'
+export const canShowVisionControls = (service, prefs = {}) =>
+  visionVoice(service) && !prefs?.local_only
 const presetField = (service) =>
   fishService(service)
     ? 'fish_voice'
@@ -294,12 +296,16 @@ export function voiceControls({ floating, send, read, readSpectra, readVision, s
       lastMuteIcon = nextMuteIcon
       mute.innerHTML = icon(nextMuteIcon)
     }
-    const canVision = !!active && visionVoice(service)
+    const canVision = canShowVisionControls(service, state().prefs)
     const vision = readVision ? readVision() : { camera: false, screen: false, shielded: false, reason: '' }
     if (camBtn) {
       camBtn.hidden = !canVision
       camBtn.setAttribute('aria-pressed', String(!!vision.camera))
-      camBtn.title = vision.camera ? 'Turn off camera' : 'Share camera'
+      camBtn.title = !active
+        ? 'Start voice with camera'
+        : vision.camera
+          ? 'Turn off camera'
+          : 'Share camera'
       camBtn.setAttribute('aria-label', camBtn.title)
       const nextCamIcon = vision.camera ? 'video-camera' : 'video-camera-slash'
       if (nextCamIcon !== lastCamIcon) {
@@ -312,11 +318,13 @@ export function voiceControls({ floating, send, read, readSpectra, readVision, s
       screenBtn.hidden = !canVision
       screenBtn.setAttribute('aria-pressed', String(!!vision.screen))
       screenBtn.classList.toggle('shielded', screenShielded)
-      screenBtn.title = vision.screen
-        ? screenShielded
-          ? 'Live screen shielded · Click to stop'
-          : 'Stop sharing live screen'
-        : 'Share live screen'
+      screenBtn.title = !active
+        ? 'Start voice with live screen'
+        : vision.screen
+          ? screenShielded
+            ? 'Live screen shielded · Click to stop'
+            : 'Stop sharing live screen'
+          : 'Share live screen'
       screenBtn.setAttribute('aria-label', screenBtn.title)
       const nextScreenIcon = screenShielded ? 'shield-check' : 'monitor-play'
       if (nextScreenIcon !== lastScreenIcon) {

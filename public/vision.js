@@ -1,5 +1,6 @@
 export const MAX_JPEG_BYTES = 44 * 1024
 export const MAX_DATACHANNEL_BYTES = 64 * 1024
+export const MAX_PREVIEW_B64_CHARS = 96_000
 export const FRAME_INTERVAL_MS = 1000
 export const QUALITY_STEPS = [0.78, 0.65, 0.52, 0.40]
 export const FALLBACK_QUALITY = 0.28
@@ -8,6 +9,62 @@ export const CAM_HEIGHT = 360
 export const SCREEN_WIDTH = 1280
 export const SCREEN_HEIGHT = 720
 export const PIP_WIDTH_RATIO = 0.22
+export const COMPACT_PILL_HEIGHT = 72
+export const COMPACT_PIP_HEIGHT = 224
+export const COMPACT_MIN_WIDTH = 100
+export const COMPACT_PIP_MIN_WIDTH = 268
+export const COMPACT_MAX_WIDTH = 392
+
+export function compactPillSize(rawWidth, pipVisible) {
+  const even = Math.ceil(Math.max(0, Number(rawWidth) || 0) / 2) * 2
+  const minWidth = pipVisible ? COMPACT_PIP_MIN_WIDTH : COMPACT_MIN_WIDTH
+  return {
+    width: Math.max(minWidth, Math.min(COMPACT_MAX_WIDTH, even)),
+    height: pipVisible ? COMPACT_PIP_HEIGHT : COMPACT_PILL_HEIGHT,
+  }
+}
+
+export async function waitForVoiceReady(voice, { timeoutMs = 6000, pollMs = 50 } = {}) {
+  if (!voice?.open) return false
+  if (voice.ready) return true
+  const deadline = Date.now() + timeoutMs
+  while (voice.open && !voice.ready && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, pollMs))
+  }
+  return !!(voice.open && voice.ready)
+}
+
+export async function triggerVisionSource({
+  source,
+  service,
+  localOnly = false,
+  voice,
+  vision,
+  startVoice,
+  waitReady = waitForVoiceReady,
+}) {
+  if (source === 'stop') {
+    if (vision) await vision.stop()
+    return { startedVoice: false, active: false }
+  }
+  if (localOnly) throw Error('Device only keeps live video off.')
+  if (!['gemini', 'duplex', 'gemini4'].includes(service)) {
+    throw Error('Live vision requires Gemini Live or Gemini Live Duplex.')
+  }
+  let startedVoice = false
+  if (!voice?.open) {
+    startedVoice = true
+    await startVoice()
+    if (!voice?.open) return { startedVoice: false, active: false }
+  }
+  const ready = await waitReady(voice)
+  if (!ready || !voice?.open) throw Error('Voice session did not finish connecting.')
+  vision.attach(voice.id)
+  if (source === 'camera') await vision.setCamera(startedVoice ? true : !vision.camera)
+  else if (source === 'screen') await vision.setScreen(startedVoice ? true : !vision.screen)
+  else throw Error('Unknown vision source.')
+  return { startedVoice, active: !!(vision.camera || vision.screen) }
+}
 
 export function stripDataUrl(input = '') {
   if (typeof input !== 'string') return ''
@@ -191,6 +248,7 @@ export class VisionSession {
     this.latestScreen = null
     this.timer = null
     this.lastSentAt = 0
+    this.lastPreviewJpeg = ''
     this.framesSent = 0
     this.sending = false
     this.epoch = 0
@@ -246,6 +304,26 @@ export class VisionSession {
     })?.catch?.(() => {})
   }
 
+  sendPreview(jpeg = '', idOverride = '') {
+    const id = idOverride || this.sessionId
+    if (!id) return
+    const active = this.camera || this.screen
+    const screenOnlyShielded = this.screen && !this.camera && this.shielded
+    const safeJpeg =
+      active && !screenOnlyShielded && typeof jpeg === 'string' && jpeg.length <= MAX_PREVIEW_B64_CHARS
+        ? jpeg
+        : ''
+    this.lastPreviewJpeg = safeJpeg
+    this.send?.('vision_preview', {
+      id,
+      jpeg: safeJpeg,
+      camera: this.camera,
+      screen: this.screen,
+      shielded: this.shielded,
+      reason: this.reason,
+    })?.catch?.(() => {})
+  }
+
   ensureTimer() {
     if (this.timer || (!this.camera && !this.screen)) return
     this.timer = setInterval(() => {
@@ -267,6 +345,7 @@ export class VisionSession {
       this.clearTimerIfIdle()
       this.notifyPreview()
       this.broadcastStatus()
+      this.sendPreview(this.screen && !this.shielded ? this.latestScreen?.jpeg || '' : '')
       return this.status()
     }
     if (!this.sessionId) throw Error('Start a voice session before enabling the camera.')
@@ -308,7 +387,38 @@ export class VisionSession {
     this.ensureTimer()
     this.notifyPreview()
     this.broadcastStatus()
-    void this.tick()
+    const sent = await this.tick()
+    if (epoch !== this.epoch || !this.camera || !this.sessionId) return this.status()
+    if (!sent) {
+      const immediate = !this.screen
+        ? this.encodeCameraOnly()?.jpeg || ''
+        : !this.shielded
+          ? this.latestScreen?.jpeg || ''
+          : ''
+      this.sendPreview(immediate)
+      if (
+        !immediate &&
+        video &&
+        typeof video.addEventListener === 'function' &&
+        video.readyState !== undefined &&
+        video.readyState < 2 &&
+        !video.videoWidth
+      ) {
+        video.addEventListener(
+          'loadeddata',
+          () => {
+            if (epoch !== this.epoch || !this.camera || !this.sessionId) return
+            void this.tick().then((didSend) => {
+              if (!didSend && epoch === this.epoch && this.camera && this.sessionId && !this.lastPreviewJpeg) {
+                const frame = this.encodeCameraOnly()?.jpeg || ''
+                if (frame) this.sendPreview(frame)
+              }
+            })
+          },
+          { once: true },
+        )
+      }
+    }
     return this.status()
   }
 
@@ -342,6 +452,7 @@ export class VisionSession {
       if (id) await this.send?.('vision_screen', { id, enabled: false })?.catch?.(() => {})
       this.notifyPreview()
       this.broadcastStatus()
+      this.sendPreview(this.camera ? this.encodeCameraOnly()?.jpeg || '' : '', id)
       return this.status()
     }
     if (!this.sessionId) throw Error('Start a voice session before sharing your screen.')
@@ -359,6 +470,7 @@ export class VisionSession {
     this.ensureTimer()
     this.notifyPreview()
     this.broadcastStatus()
+    this.sendPreview(this.camera ? this.lastPreviewJpeg : '')
     return this.status()
   }
 
@@ -373,7 +485,12 @@ export class VisionSession {
       // Purge cached pixels immediately so no shielded content can leak or linger in PiP.
       this.latestScreen = { jpeg: '', shielded: true, reason: nextReason, bounds: payload.bounds || null, at: this.now() }
       this.notifyPreview()
-      if (changed) this.broadcastStatus()
+      if (changed) {
+        this.broadcastStatus()
+        this.sendPreview('')
+      } else if (!this.camera && this.lastPreviewJpeg) {
+        this.sendPreview('')
+      }
       return
     }
     const jpeg = stripDataUrl(payload.jpeg || '')
@@ -388,7 +505,10 @@ export class VisionSession {
       at: this.now(),
     }
     this.notifyPreview()
-    if (wasShielded) this.broadcastStatus()
+    if (wasShielded) {
+      this.broadcastStatus()
+      if (this.camera) this.sendPreview(this.lastPreviewJpeg)
+    }
     if (!this.camera && jpeg) void this.tick()
   }
 
@@ -476,6 +596,7 @@ export class VisionSession {
       this.lastSentAt = this.now()
       this.framesSent++
       this.emitFrame?.(encoded.jpeg)
+      this.sendPreview(encoded.jpeg)
       return true
     } finally {
       this.sending = false
@@ -498,6 +619,7 @@ export class VisionSession {
     this.latestScreen = null
     this.sessionId = ''
     this.lastSentAt = 0
+    this.lastPreviewJpeg = ''
     this.sending = false
     if (wasScreen && id) {
       await this.send?.('vision_screen', { id, enabled: false })?.catch?.(() => {})
@@ -505,6 +627,7 @@ export class VisionSession {
     if (wasActive) {
       this.notifyPreview()
       this.broadcastStatus()
+      this.sendPreview('', id)
     }
   }
 }

@@ -184,8 +184,7 @@ impl OverlayState {
         self.camera || self.screen
     }
     fn keep_visible(&self) -> bool {
-        self.vision_active()
-            || self.annotated
+        self.annotated
             || self
                 .takeover_until
                 .is_some_and(|until| std::time::Instant::now() < until)
@@ -280,10 +279,12 @@ fn toggle(app: &AppHandle) {
 
 const BAR: (f64, f64) = (424., 52.);
 const PILL_HEIGHT: f64 = 72.;
+const COMPACT_MAX_WIDTH: u64 = 392;
+const COMPACT_MAX_HEIGHT: u64 = 260;
 fn widget_size(view: &str, content_width: Option<u64>) -> Result<(f64, f64)> {
     Ok(match view {
         "compact" => (
-            content_width.unwrap_or(184).clamp(100, 332) as f64,
+            content_width.unwrap_or(184).clamp(100, COMPACT_MAX_WIDTH) as f64,
             PILL_HEIGHT,
         ),
         "compose" => BAR,
@@ -298,7 +299,12 @@ fn widget_size(view: &str, content_width: Option<u64>) -> Result<(f64, f64)> {
 }
 
 fn widget_height(view: &str, base: f64, draft_height: Option<u64>, is_wayland: bool) -> f64 {
-    if view == "compose" {
+    if view == "compact" {
+        match draft_height {
+            Some(h) if h > 0 => h.clamp(PILL_HEIGHT as u64, COMPACT_MAX_HEIGHT) as f64,
+            _ => PILL_HEIGHT,
+        }
+    } else if view == "compose" {
         draft_height.unwrap_or(52).clamp(52, 208) as f64
     } else if view == "controls" && is_wayland {
         draft_height.unwrap_or(232).clamp(232, 520) as f64
@@ -597,6 +603,12 @@ fn expand_overlay(app: &AppHandle) {
     }
     let _ = w.show();
 }
+fn hide_overlay(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("overlay") {
+        let _ = w.hide();
+        let _ = w.set_size(LogicalSize::new(100., 82.));
+    }
+}
 fn apply_vision_state(app: &AppHandle, payload: &Value, notify_widget: bool) {
     let merged = if let Some(state) = app.try_state::<Desktop>() {
         let mut st = state.overlay.lock().unwrap();
@@ -626,13 +638,8 @@ fn apply_vision_state(app: &AppHandle, payload: &Value, notify_widget: bool) {
             "reason": st.reason,
         });
         drop(st);
-        if OVERLAY {
-            if vision_active {
-                OVERLAY_ID.fetch_add(1, Ordering::SeqCst);
-                expand_overlay(app);
-            } else if !keep {
-                hide(app, "overlay");
-            }
+        if OVERLAY && !vision_active && !keep {
+            hide_overlay(app);
         }
         out
     } else {
@@ -659,7 +666,7 @@ fn clear_overlay_annotations(app: &AppHandle) {
         send(app, "overlay", "overlay_clear", &json!({}));
         if !keep {
             OVERLAY_ID.fetch_add(1, Ordering::SeqCst);
-            hide(app, "overlay");
+            hide_overlay(app);
         }
     }
 }
@@ -694,7 +701,7 @@ fn emit_overlay_takeover(app: &AppHandle, reason: &str) {
                 false
             };
             if !keep {
-                hide(&app, "overlay");
+                hide_overlay(&app);
             }
         }
     });
@@ -821,7 +828,7 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                         false
                     };
                     if !keep {
-                        hide(&app, "overlay");
+                        hide_overlay(&app);
                     }
                 }
             });
@@ -1009,17 +1016,11 @@ fn retire_overlay(app: &AppHandle, ms: u64) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(ms)).await;
         if OVERLAY_ID.load(Ordering::SeqCst) == id {
-            let (keep, vision) = app
+            let keep = app
                 .try_state::<Desktop>()
-                .map(|d| {
-                    let st = d.overlay.lock().unwrap();
-                    (st.keep_visible(), st.vision_active())
-                })
-                .unwrap_or((false, false));
-            if vision {
-                expand_overlay(&app);
-            } else if !keep {
-                hide(&app, "overlay");
+                .is_some_and(|d| d.overlay.lock().unwrap().keep_visible());
+            if !keep {
+                hide_overlay(&app);
             }
         }
     });
@@ -1285,15 +1286,18 @@ impl Desktop {
                 show(app, "widget", true);
             }
             "resize_widget" if label == "widget" => {
-                let height = data["height"].as_u64();
-                if height.is_none() || rt.lock.state() == "idle" {
-                    resize_widget(
-                        app,
-                        arg(&data, "view")?,
-                        data["width"].as_u64(),
-                        height,
-                        false,
-                    )?;
+                let view = arg(&data, "view")?;
+                let dim = |field: &str| {
+                    data[field].as_u64().or_else(|| {
+                        data[field]
+                            .as_f64()
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .map(|v| v.round() as u64)
+                    })
+                };
+                let height = dim("height");
+                if height.is_none() || rt.lock.state() == "idle" || view == "compact" {
+                    resize_widget(app, view, dim("width"), height, false)?;
                 }
             }
             "permission" => rt.device.permissions_page(arg(&data, "kind")?)?,
@@ -1695,23 +1699,34 @@ impl Desktop {
                 send(app, "widget", "vision_toggle", &json!({"source": source}));
             }
             "vision_preview" if label == "widget" => {
-                if self.voice.current(arg(&data, "id")?)
-                    && app
-                        .get_webview_window("console")
-                        .is_some_and(|w| w.is_visible().unwrap_or(false))
-                {
-                    let jpeg = data["jpeg"].as_str().unwrap_or_default();
-                    ensure!(jpeg.len() <= 96_000, "Preview frame too large");
+                let id = data["id"].as_str().unwrap_or_default();
+                let jpeg = data["jpeg"].as_str().unwrap_or_default();
+                let camera = data["camera"] == true;
+                let screen = data["screen"] == true;
+                let shielded = data["shielded"] == true;
+                let reason = crate::model::short(data["reason"].as_str().unwrap_or_default(), 160);
+                let clearing = jpeg.is_empty() && !camera && !screen;
+                ensure!(jpeg.len() <= 128_000, "Preview frame too large");
+                let allowed = if clearing {
+                    true
+                } else {
+                    !id.is_empty() && self.voice.current(id)
+                };
+                let console_visible = app
+                    .get_webview_window("console")
+                    .is_some_and(|w| w.is_visible().unwrap_or(false));
+                if allowed && (console_visible || jpeg.is_empty()) {
                     send(
                         app,
                         "console",
                         "vision_preview",
                         &json!({
-                            "id": data["id"],
-                            "jpeg": jpeg,
-                            "camera": data["camera"] == true,
-                            "screen": data["screen"] == true,
-                            "shielded": data["shielded"] == true,
+                            "id": id,
+                            "jpeg": if shielded { "" } else { jpeg },
+                            "camera": camera,
+                            "screen": screen,
+                            "shielded": shielded,
+                            "reason": reason,
                         }),
                     );
                 }
@@ -2000,8 +2015,12 @@ fn internal(u: &tauri::Url) -> bool {
         ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
     ) && u.port().is_none()
 }
+fn protect_window_capture(id: &str, protect_all: bool, allow_capture: bool) -> bool {
+    protect_all || (id == "confirm" && !allow_capture)
+}
 fn windows(app: &AppHandle) -> Result<()> {
-    let protect_capture = !settings::env_flag("HOVER_ALLOW_CAPTURE");
+    let protect_all = settings::env_flag("HOVER_PROTECT_CAPTURE");
+    let allow_capture = settings::env_flag("HOVER_ALLOW_CAPTURE");
     let main = WebviewWindowBuilder::new(app, "console", WebviewUrl::App("index.html".into()))
         .title("Hover")
         .inner_size(1220., 806.)
@@ -2024,7 +2043,7 @@ fn windows(app: &AppHandle) -> Result<()> {
         .visible(false)
         .background_color(tauri::webview::Color(249, 251, 254, 255))
         .build()?;
-    if protect_capture {
+    if protect_window_capture("console", protect_all, allow_capture) {
         let _ = main.set_content_protected(true);
     }
     for (id, w, h) in [
@@ -2049,7 +2068,7 @@ fn windows(app: &AppHandle) -> Result<()> {
         .focused(false)
         .visible(false)
         .inner_size(w, h)
-        .content_protected(protect_capture)
+        .content_protected(protect_window_capture(id, protect_all, allow_capture))
         .on_navigation(internal)
         .on_permission_request(|view, kind| {
             let local = view.url().ok().as_ref().is_some_and(internal);
@@ -2161,7 +2180,7 @@ fn startup(app: &AppHandle) -> Result<()> {
     {
         extern "C" {
             fn rd_track_widget(window: *mut std::ffi::c_void);
-            fn rd_track_overlay(window: *mut std::ffi::c_void);
+            fn rd_track_overlay(window: *mut std::ffi::c_void, protect_capture: bool);
         }
         let widget = app
             .get_webview_window("widget")
@@ -2169,7 +2188,12 @@ fn startup(app: &AppHandle) -> Result<()> {
         unsafe { rd_track_widget(widget.ns_window()?) };
         if let Some(overlay) = app.get_webview_window("overlay") {
             if let Ok(ns) = overlay.ns_window() {
-                unsafe { rd_track_overlay(ns) };
+                let protect_overlay = protect_window_capture(
+                    "overlay",
+                    settings::env_flag("HOVER_PROTECT_CAPTURE"),
+                    settings::env_flag("HOVER_ALLOW_CAPTURE"),
+                );
+                unsafe { rd_track_overlay(ns, protect_overlay) };
             }
         }
     }
@@ -2574,5 +2598,53 @@ mod profile_tests {
             super::widget_height("expanded", 368., Some(480), true),
             368.
         );
+    }
+
+    #[test]
+    fn compact_widget_supports_pip_sizing() {
+        assert_eq!(super::widget_height("compact", 72., None, false), 72.);
+        assert_eq!(super::widget_height("compact", 72., Some(0), false), 72.);
+        assert_eq!(super::widget_height("compact", 72., Some(48), false), 72.);
+        assert_eq!(super::widget_height("compact", 72., Some(224), false), 224.);
+        assert_eq!(super::widget_height("compact", 72., Some(260), true), 260.);
+        assert_eq!(super::widget_height("compact", 72., Some(400), false), 260.);
+        assert_eq!(super::widget_size("compact", None).unwrap(), (184., 72.));
+        assert_eq!(super::widget_size("compact", Some(60)).unwrap(), (100., 72.));
+        assert_eq!(super::widget_size("compact", Some(268)).unwrap(), (268., 72.));
+        assert_eq!(super::widget_size("compact", Some(392)).unwrap(), (392., 72.));
+        assert_eq!(super::widget_size("compact", Some(500)).unwrap(), (392., 72.));
+    }
+
+    #[test]
+    fn overlay_stays_hidden_for_vision_only_and_shows_for_annotations() {
+        let mut st = super::OverlayState::default();
+        assert!(!st.keep_visible());
+        st.camera = true;
+        st.screen = true;
+        assert!(st.vision_active());
+        assert!(!st.keep_visible());
+        st.annotated = true;
+        assert!(st.keep_visible());
+        st.annotated = false;
+        assert!(!st.keep_visible());
+        st.takeover_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        assert!(st.keep_visible());
+        st.takeover_until = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(!st.keep_visible());
+    }
+
+    #[test]
+    fn content_protection_defaults_to_confirm_only() {
+        assert!(!super::protect_window_capture("console", false, false));
+        assert!(!super::protect_window_capture("widget", false, false));
+        assert!(!super::protect_window_capture("overlay", false, false));
+        assert!(super::protect_window_capture("confirm", false, false));
+
+        assert!(super::protect_window_capture("console", true, false));
+        assert!(super::protect_window_capture("widget", true, false));
+        assert!(super::protect_window_capture("overlay", true, false));
+        assert!(super::protect_window_capture("confirm", true, false));
+
+        assert!(!super::protect_window_capture("confirm", false, true));
     }
 }

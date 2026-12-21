@@ -1,17 +1,27 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
   CAM_HEIGHT,
   CAM_WIDTH,
+  COMPACT_MAX_WIDTH,
+  COMPACT_MIN_WIDTH,
+  COMPACT_PILL_HEIGHT,
+  COMPACT_PIP_HEIGHT,
+  COMPACT_PIP_MIN_WIDTH,
   MAX_JPEG_BYTES,
   VisionSession,
   base64ByteLength,
   cameraError,
+  compactPillSize,
   compositeDualFrame,
   encodeCanvasJpeg,
   fitDimensions,
   stripDataUrl,
+  triggerVisionSource,
 } from '../public/vision.js'
+import { consoleView } from '../public/layout.js'
+import { canShowVisionControls } from '../public/voice-controls.js'
 import { DuplexPeer } from '../public/duplex.js'
 import { Conversation } from '../public/audio.js'
 
@@ -401,4 +411,266 @@ test('Conversation.sendVideoFrame routes Duplex, Gemini Bidi, rejects Fish and o
   }
   assert.equal(conv.sendVideoFrame(VALID_JPEG_B64), true)
   assert.deepEqual(duplexFrames, [VALID_JPEG_B64])
+})
+
+test('Pre-call vision button visibility shows for Gemini/Duplex unless local_only is set', () => {
+  assert.equal(canShowVisionControls('gemini', { local_only: false }), true)
+  assert.equal(canShowVisionControls('duplex', { local_only: false }), true)
+  assert.equal(canShowVisionControls('gemini4', { local_only: false }), true)
+  assert.equal(canShowVisionControls('duplex', { local_only: true }), false)
+  assert.equal(canShowVisionControls('fish', { local_only: false }), false)
+  assert.equal(canShowVisionControls('fish_realtime', { local_only: false }), false)
+  assert.equal(canShowVisionControls('text', { local_only: false }), false)
+})
+
+test('Pre-call triggerVisionSource auto-starts voice and enables requested video source once connected', async () => {
+  const voice = { open: false, ready: false, id: '' }
+  const calls = []
+  const vision = {
+    camera: false,
+    screen: false,
+    attach(id) {
+      calls.push(['attach', id])
+    },
+    async setCamera(on) {
+      calls.push(['setCamera', on])
+      this.camera = on
+    },
+    async setScreen(on) {
+      calls.push(['setScreen', on])
+      this.screen = on
+    },
+    async stop() {
+      calls.push(['stop'])
+      this.camera = false
+      this.screen = false
+    },
+  }
+
+  let startedCount = 0
+  const startVoice = async () => {
+    startedCount++
+    voice.open = true
+    voice.id = 'call-auto-1'
+    // Simulate Bidi warm-up where voice.ready flips shortly after start()
+    setTimeout(() => {
+      voice.ready = true
+    }, 10)
+  }
+
+  // Click Camera while idle -> auto-starts voice, waits for ready, turns camera ON.
+  const camResult = await triggerVisionSource({
+    source: 'camera',
+    service: 'duplex',
+    localOnly: false,
+    voice,
+    vision,
+    startVoice,
+  })
+  assert.deepEqual(camResult, { startedVoice: true, active: true })
+  assert.equal(startedCount, 1)
+  assert.equal(vision.camera, true)
+  assert.deepEqual(calls, [
+    ['attach', 'call-auto-1'],
+    ['setCamera', true],
+  ])
+
+  // Click Camera again while active -> toggles camera OFF without restarting voice.
+  const toggleOff = await triggerVisionSource({
+    source: 'camera',
+    service: 'duplex',
+    localOnly: false,
+    voice,
+    vision,
+    startVoice,
+  })
+  assert.deepEqual(toggleOff, { startedVoice: false, active: false })
+  assert.equal(startedCount, 1)
+  assert.equal(vision.camera, false)
+
+  // Click Screen while idle -> auto-starts voice and turns screen ON.
+  voice.open = false
+  voice.ready = false
+  voice.id = ''
+  const screenResult = await triggerVisionSource({
+    source: 'screen',
+    service: 'gemini',
+    localOnly: false,
+    voice,
+    vision,
+    startVoice,
+  })
+  assert.deepEqual(screenResult, { startedVoice: true, active: true })
+  assert.equal(vision.screen, true)
+
+  // Aborts cleanly if startVoice opens settings instead of starting a call.
+  voice.open = false
+  voice.ready = false
+  const aborted = await triggerVisionSource({
+    source: 'camera',
+    service: 'duplex',
+    localOnly: false,
+    voice,
+    vision,
+    startVoice: async () => {},
+  })
+  assert.deepEqual(aborted, { startedVoice: false, active: false })
+
+  // Rejects localOnly and non-vision voice services.
+  await assert.rejects(
+    () =>
+      triggerVisionSource({
+        source: 'camera',
+        service: 'duplex',
+        localOnly: true,
+        voice,
+        vision,
+        startVoice,
+      }),
+    /Device only/,
+  )
+  await assert.rejects(
+    () =>
+      triggerVisionSource({
+        source: 'screen',
+        service: 'fish',
+        localOnly: false,
+        voice,
+        vision,
+        startVoice,
+      }),
+    /Gemini Live/,
+  )
+})
+
+test('VisionSession emits vision_preview immediately on camera start, loadeddata fallback, shielded zero-jpeg purge and stop', async () => {
+  let clock = 20_000
+  const previewOps = []
+  const emittedFrames = []
+  const { stream } = makeFakeStream()
+  let videoListeners = new Map()
+  const video = {
+    videoWidth: 0,
+    videoHeight: 0,
+    readyState: 0,
+    paused: false,
+    srcObject: null,
+    async play() {},
+    pause() {
+      this.paused = true
+    },
+    addEventListener(name, fn) {
+      videoListeners.set(name, fn)
+    },
+  }
+
+  const session = new VisionSession({
+    send: async (op, data) => {
+      if (op === 'vision_preview') previewOps.push(data)
+      return {}
+    },
+    emitFrame: (b64) => emittedFrames.push(b64),
+    captureCamera: async () => stream,
+    createVideo: () => video,
+    createCanvas: () => makeFakeCanvas(() => 14 * 1024),
+    loadImage: async () => ({ naturalWidth: 1280, naturalHeight: 720 }),
+    now: () => clock,
+  })
+  session.attach('sess-preview')
+
+  // Camera enabled before first decoded frame -> immediate toggle-on preview sent (jpeg: '')
+  await session.setCamera(true)
+  assert.equal(previewOps.length, 1)
+  assert.deepEqual(previewOps[0], {
+    id: 'sess-preview',
+    jpeg: '',
+    camera: true,
+    screen: false,
+    shielded: false,
+    reason: '',
+  })
+
+  // First decoded frame triggers loadeddata -> immediate live preview frame without waiting 1s
+  video.videoWidth = CAM_WIDTH
+  video.videoHeight = CAM_HEIGHT
+  video.readyState = 4
+  videoListeners.get('loadeddata')?.()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(emittedFrames.length, 1)
+  assert.equal(previewOps.length, 2)
+  assert.equal(previewOps[1].camera, true)
+  assert(previewOps[1].jpeg.length > 0)
+
+  // Turn on screen and receive unshielded frame -> dual composite preview emitted
+  await session.setScreen(true)
+  assert.equal(previewOps.at(-1).screen, true)
+  session.receiveScreenFrame({ id: 'sess-preview', jpeg: VALID_JPEG_B64, shielded: false })
+  clock += 1000
+  assert.equal(await session.tick(), true)
+  assert.equal(previewOps.at(-1).camera, true)
+  assert.equal(previewOps.at(-1).screen, true)
+  assert.equal(previewOps.at(-1).shielded, false)
+  assert(previewOps.at(-1).jpeg.length > 0)
+
+  // Shield engages -> immediate zero-jpeg purge emitted to Console
+  session.receiveScreenFrame({
+    id: 'sess-preview',
+    jpeg: fakeJpegOfBytes(1024),
+    shielded: true,
+    reason: '1Password visible',
+  })
+  assert.deepEqual(previewOps.at(-1), {
+    id: 'sess-preview',
+    jpeg: '',
+    camera: true,
+    screen: true,
+    shielded: true,
+    reason: '1Password visible',
+  })
+
+  // Turn off camera while screen is still shielded -> stays zero-jpeg purged
+  await session.setCamera(false)
+  assert.deepEqual(previewOps.at(-1), {
+    id: 'sess-preview',
+    jpeg: '',
+    camera: false,
+    screen: true,
+    shielded: true,
+    reason: '1Password visible',
+  })
+
+  // Stop session -> sends final cleared vision_preview with original session id
+  await session.stop()
+  assert.deepEqual(previewOps.at(-1), {
+    id: 'sess-preview',
+    jpeg: '',
+    camera: false,
+    screen: false,
+    shielded: false,
+    reason: '',
+  })
+})
+
+test('Compact widget PiP resize logic matches native contract (height 72/224, width 268..392)', () => {
+  assert.deepEqual(compactPillSize(150, false), { width: 150, height: COMPACT_PILL_HEIGHT })
+  assert.deepEqual(compactPillSize(60, false), { width: COMPACT_MIN_WIDTH, height: COMPACT_PILL_HEIGHT })
+  assert.deepEqual(compactPillSize(500, false), { width: COMPACT_MAX_WIDTH, height: COMPACT_PILL_HEIGHT })
+
+  assert.deepEqual(compactPillSize(150, true), { width: COMPACT_PIP_MIN_WIDTH, height: COMPACT_PIP_HEIGHT })
+  assert.deepEqual(compactPillSize(269, true), { width: 270, height: COMPACT_PIP_HEIGHT })
+  assert.deepEqual(compactPillSize(500, true), { width: COMPACT_MAX_WIDTH, height: COMPACT_PIP_HEIGHT })
+  assert.equal(COMPACT_PILL_HEIGHT, 72)
+  assert.equal(COMPACT_PIP_HEIGHT, 224)
+  assert.equal(COMPACT_PIP_MIN_WIDTH, 268)
+  assert.equal(COMPACT_MAX_WIDTH, 392)
+})
+
+test('Console layout includes #console-vision-preview and compact CSS does not hide .vision-pip', () => {
+  const html = consoleView()
+  assert.match(html, /id="console-vision-preview"/)
+  assert.match(html, /id="console-vision-img"/)
+  assert.match(html, /data-action="vision-stop"/)
+
+  const css = readFileSync(new URL('../public/app.css', import.meta.url), 'utf8')
+  assert.doesNotMatch(css, /\.instrument\.compact\s+\.vision-pip\s*[,{][^}]*display\s*:\s*none/)
 })

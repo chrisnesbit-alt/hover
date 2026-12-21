@@ -116,6 +116,27 @@ const consoleVisionBadge = `<div id="console-vision-pill" class="console-vision-
   <span id="console-vision-label">Live Vision</span>
   <button type="button" class="vision-pip-off" data-action="vision-stop" title="Stop sharing video" aria-label="Stop sharing video">${icon('x')}</button>
 </div>`
+const consoleVisionPreview = `<section id="console-vision-preview" class="console-vision-preview" aria-label="Live video preview" hidden>
+  <div class="console-vision-stage">
+    <img id="console-vision-img" class="console-vision-img" alt="Live video preview" hidden>
+    <div id="console-vision-placeholder" class="console-vision-placeholder" hidden>
+      ${icon('video-camera')}
+      <span id="console-vision-placeholder-text">Starting video preview…</span>
+    </div>
+    <div id="console-vision-shield" class="vision-shield-layer" hidden>
+      ${icon('shield-check')}
+      <strong>Shielded</strong>
+      <small id="console-vision-shield-reason">Private window hidden</small>
+    </div>
+    <div id="console-vision-shield-chip" class="vision-shield-chip" hidden>${icon('shield-check')}<span>Screen shielded</span></div>
+  </div>
+  <div class="console-vision-bar">
+    <span class="vision-live-dot" aria-hidden="true"></span>
+    <span id="console-vision-preview-icon" class="console-vision-icon">${icon('video-camera')}</span>
+    <span id="console-vision-preview-label" class="console-vision-preview-label">Live Vision</span>
+    <button type="button" class="soft console-vision-stop" data-action="vision-stop" title="Stop sharing video" aria-label="Stop sharing video">${icon('x')}<span>Stop</span></button>
+  </div>
+</section>`
 const status = `<span class="led" aria-hidden="true"></span><span class="status" role="status">Ready</span>`
 const voiceTime = `<span role="timer" class="call-time" hidden aria-label="Call duration"></span>`
 const wave = `<canvas class="wave" aria-hidden="true"></canvas>`
@@ -271,6 +292,7 @@ function session() {
       <div class="voice-channel voice-output"><span>${icon('speaker-high')}Hover output</span><canvas class="output-wave" aria-hidden="true"></canvas></div>
     </div>
   </div>
+  ${consoleVisionPreview}
   <aside class="voice-tools" aria-labelledby="voice-tools-title">
     <header>${icon('wrench')}<h2 id="voice-tools-title">Tool calls</h2><span id="voice-tool-count" hidden></span></header>
     <div id="voice-tool-list" role="log" aria-label="Voice tool calls"></div>

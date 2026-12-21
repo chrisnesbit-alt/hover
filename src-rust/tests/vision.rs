@@ -5,7 +5,7 @@ use reflexdesk::{
     model::{Action, Frame, Permissions, WindowInfo},
     platform::DesktopDriver,
     settings::{Keys, Prefs, Speech},
-    tools::{argument, client_tool, OVERLAY_ANNOTATE_TTL_MS, TOOLS},
+    tools::{argument, client_tool, gemini_function, OVERLAY_ANNOTATE_TTL_MS, TOOLS},
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -160,14 +160,155 @@ async fn point_on_screen_validates_redacts_and_emits_overlay_annotation() {
     // Strict bounds & schema validation.
     for bad in [
         json!({"x": -0.01, "y": 0.5}),
-        json!({"x": 1.01, "y": 0.5}),
+        json!({"x": 1000.1, "y": 0.5}),
         json!({"x": 0.5, "y": -0.1}),
-        json!({"x": 0.5, "y": 1.5}),
-        json!({"x": 0.5, "y": 0.5, "style": "triangle"}),
+        json!({"x": 0.5, "y": 1500}),
+        json!({"x": "abc", "y": 0.5}),
+        json!({"x": 0.5, "y": 0.5, "w": -0.1}),
+        json!({"x": 0.5, "y": 0.5, "h": 1200}),
+        json!({"x": 0.5, "y": 0.5, "style": 99}),
         json!({"x": 0.5, "y": 0.5, "label": "x".repeat(121)}),
         json!({"x": 0.5, "y": 0.5, "label": "hi\nthere"}),
-        json!({"x": 0.5, "y": 0.5, "unexpected": 1}),
     ] {
         assert!(argument("point_on_screen", &bad).is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn point_on_screen_normalizes_thousand_scale_strings_synonyms_defaults_and_extra_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel::<(String, Value)>();
+    let rt = Arc::new(
+        Runtime::new(
+            dir.path().into(),
+            Arc::new(DummyDriver),
+            Keys::default(),
+            Prefs {
+                voice: Speech::Duplex,
+                embedding: false,
+                ..Prefs::default()
+            },
+            Arc::new(Network),
+            Arc::new(move |kind, payload| {
+                let _ = tx.send((kind.to_owned(), payload));
+            }),
+        )
+        .unwrap(),
+    );
+
+    // 0..=1000 coordinates, rectangle synonym, harmless extra keys (color, radius, duration).
+    let res = client_tool(
+        &rt,
+        "point_on_screen",
+        json!({
+            "x": 500,
+            "y": 250,
+            "w": 200,
+            "h": 100,
+            "style": "rectangle",
+            "color": "#ff3b30",
+            "radius": 24,
+            "duration": 5000,
+            "label": "Search bar"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res, json!({"shown": true, "label": "Search bar"}));
+    let (kind, ev) = rx.try_recv().unwrap();
+    assert_eq!(kind, "overlay_annotate");
+    assert_eq!(ev["x"], 0.5);
+    assert_eq!(ev["y"], 0.25);
+    assert_eq!(ev["w"], 0.2);
+    assert_eq!(ev["h"], 0.1);
+    assert_eq!(ev["style"], "box");
+    assert_eq!(ev["label"], "Search bar");
+
+    // Numeric strings + ring synonym + omitted w/h get visible default dimensions.
+    client_tool(
+        &rt,
+        "point_on_screen",
+        json!({
+            "x": "750",
+            "y": "500",
+            "style": "ring",
+            "text": "ignored extra key"
+        }),
+    )
+    .await
+    .unwrap();
+    let (_, ev_ring) = rx.try_recv().unwrap();
+    assert_eq!(ev_ring["x"], 0.75);
+    assert_eq!(ev_ring["y"], 0.5);
+    assert_eq!(ev_ring["style"], "circle");
+    assert_eq!(ev_ring["w"], 0.12);
+    assert_eq!(ev_ring["h"], 0.1);
+
+    // Highlight synonym maps to box, numeric string 0..1 stays normalized.
+    client_tool(
+        &rt,
+        "point_on_screen",
+        json!({
+            "x": "0.25",
+            "y": "0.5",
+            "style": "highlight"
+        }),
+    )
+    .await
+    .unwrap();
+    let (_, ev_hl) = rx.try_recv().unwrap();
+    assert_eq!(ev_hl["x"], 0.25);
+    assert_eq!(ev_hl["y"], 0.5);
+    assert_eq!(ev_hl["style"], "box");
+    assert_eq!(ev_hl["w"], 0.12);
+    assert_eq!(ev_hl["h"], 0.1);
+
+    // Pointer synonym maps to arrow and keeps 0.0 w/h when omitted.
+    client_tool(
+        &rt,
+        "point_on_screen",
+        json!({"x": 0.4, "y": 0.6, "style": "pointer"}),
+    )
+    .await
+    .unwrap();
+    let (_, ev_arrow) = rx.try_recv().unwrap();
+    assert_eq!(ev_arrow["style"], "arrow");
+    assert_eq!(ev_arrow["w"], 0.0);
+    assert_eq!(ev_arrow["h"], 0.0);
+
+    // Unrecognized harmless style falls back to circle.
+    client_tool(
+        &rt,
+        "point_on_screen",
+        json!({"x": 0.5, "y": 0.5, "style": "spotlight"}),
+    )
+    .await
+    .unwrap();
+    let (_, ev_fallback) = rx.try_recv().unwrap();
+    assert_eq!(ev_fallback["style"], "circle");
+}
+
+#[test]
+fn gemini_function_preserves_point_on_screen_parameter_descriptions() {
+    let idx = TOOLS
+        .iter()
+        .position(|(name, _, _)| *name == "point_on_screen")
+        .expect("point_on_screen registered");
+    let func = gemini_function(idx);
+    let desc = func["description"].as_str().unwrap().to_ascii_lowercase();
+    assert!(desc.contains("draw"), "tool description should mention draw: {desc}");
+    assert!(desc.contains("circle"));
+    assert!(desc.contains("box"));
+    assert!(desc.contains("arrow"));
+
+    let props = func["parameters"]["properties"].as_object().unwrap();
+    for key in ["x", "y", "w", "h", "label", "style"] {
+        let param_desc = props[key]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !param_desc.is_empty(),
+            "gemini_function stripped description for parameter {key}"
+        );
     }
 }

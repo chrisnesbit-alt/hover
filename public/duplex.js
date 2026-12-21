@@ -249,11 +249,14 @@ export class DuplexPeer {
     const generation = this.toolGeneration
     const reply = { event_type: 'function_result', call_id: callId, name, is_error: false }
     try {
-      if (!tools.has(name) || (name !== stop && this.muted)) throw Error()
+      if (!tools.has(name)) throw Error('Unsupported tool')
+      if (name !== stop && this.muted) throw Error('Microphone is muted')
       reply.result = await this.send('voice_tool', { id: this.id, callId, name, args: args ?? {} })
-    } catch {
+    } catch (err) {
       reply.is_error = true
-      reply.result = { error: 'Tool stopped or unavailable' }
+      const raw = typeof err?.message === 'string' ? err.message : typeof err === 'string' ? err : ''
+      const message = raw.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 200)
+      reply.result = { error: message || 'Tool failed' }
     }
     if (this.ending || generation !== this.toolGeneration) return
     if (this.direct) return this.direct.input('duplex_result', JSON.stringify(reply))

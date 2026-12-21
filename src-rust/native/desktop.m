@@ -20,7 +20,25 @@ static void onMain(void (^action)(void)){
 }
 static __weak NSWindow *hoverWidget;
 static _Atomic NSInteger overlayWindowNumber = 0;
+static _Atomic bool overlayProtectCapture = false;
 static _Atomic pid_t lastExternalApp = 0;
+
+static BOOL protectCaptureEnv(void) {
+    const char *raw = getenv("HOVER_PROTECT_CAPTURE");
+    if (!raw) return NO;
+    NSString *s = [[NSString stringWithUTF8String:raw]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        .lowercaseString;
+    if (!s.length) return NO;
+    return !([s isEqualToString:@"0"] || [s isEqualToString:@"false"] ||
+             [s isEqualToString:@"no"] || [s isEqualToString:@"off"]);
+}
+
+static NSWindowSharingType overlaySharingType(void) {
+    return (atomic_load(&overlayProtectCapture) || protectCaptureEnv())
+        ? NSWindowSharingNone
+        : NSWindowSharingReadOnly;
+}
 void rd_track_widget(void *handle) {
     NSWindow *window = (__bridge NSWindow *)handle;
     onMain(^{
@@ -40,9 +58,17 @@ void rd_track_widget(void *handle) {
         });
     });
 }
-void rd_track_overlay(void *handle) {
+void rd_track_overlay(void *handle, bool protectCapture) {
     NSWindow *window = (__bridge NSWindow *)handle;
-    onMain(^{ atomic_store(&overlayWindowNumber, window ? window.windowNumber : 0); });
+    atomic_store(&overlayProtectCapture, protectCapture);
+    onMain(^{
+        atomic_store(&overlayWindowNumber, window ? window.windowNumber : 0);
+        if (window) {
+            window.level = NSFloatingWindowLevel;
+            window.ignoresMouseEvents = YES;
+            window.sharingType = overlaySharingType();
+        }
+    });
 }
 static CGDirectDisplayID screenID(NSScreen *screen);
 static CGDirectDisplayID displayForRect(CGRect window);
@@ -95,7 +121,8 @@ void rd_overlay_display(void *handle, uint32_t targetDisplay) {
         window.hasShadow = NO;
         window.ignoresMouseEvents = YES;
         window.hidesOnDeactivate = NO;
-        window.level = NSStatusWindowLevel;
+        window.level = NSFloatingWindowLevel;
+        window.sharingType = overlaySharingType();
         window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
             NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
         if (!NSEqualRects(window.frame, frame)) {
