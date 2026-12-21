@@ -51,7 +51,12 @@ extern "C" {
         need_jpeg: bool,
     ) -> *mut c_char;
     fn rd_mouse(kind: i32, x: f64, y: f64, count: i32) -> bool;
+    fn rd_scroll(x: f64, y: f64, dy: i32, dx: i32) -> bool;
+    fn rd_cursor_location(x: *mut f64, y: *mut f64) -> bool;
     fn rd_key(code: i32, command: bool, value: *const u16, length: i32) -> bool;
+    fn rd_key_flags(code: i32, mask: u64) -> bool;
+    fn rd_skydive_point_guard(x: f64, y: f64) -> i32;
+    fn rd_skydive_focus_guard() -> i32;
     fn rd_open_url(url: *const c_char, app: *const c_char, background: bool) -> bool;
     fn rd_open_app(app: *const c_char) -> bool;
     fn rd_hide_app(app: *const c_char) -> bool;
@@ -429,6 +434,106 @@ fn title_change_only(before: &WindowInfo, after: &WindowInfo) -> bool {
         && before.title != after.title
 }
 
+const SKYDIVE_MOD_CMD: u64 = 1;
+const SKYDIVE_MOD_SHIFT: u64 = 2;
+
+/// Parse a safe keyboard key or shortcut chord into `(mac_keycode, modifier_mask)`.
+/// Strict allowlist: explicitly refuses dangerous system chords (`cmd+opt+esc`,
+/// `cmd+q`, `ctrl+cmd+q`, `cmd+shift+q`, power/sleep/eject, Spotlight, etc.).
+fn parse_skydive_chord(raw: &str) -> Result<(i32, u64)> {
+    let normalized = raw
+        .trim()
+        .to_ascii_lowercase()
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| match part {
+            "command" | "meta" | "super" => "cmd",
+            "control" => "ctrl",
+            "option" | "alt" => "opt",
+            "return" => "enter",
+            "esc" => "escape",
+            "del" | "delete" => "backspace",
+            "arrowup" => "up",
+            "arrowdown" => "down",
+            "arrowleft" => "left",
+            "arrowright" => "right",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    let spec = match normalized.as_str() {
+        // Safe single keys
+        "enter" => (36, 0),
+        "escape" => (53, 0),
+        "tab" => (48, 0),
+        "shift+tab" => (48, SKYDIVE_MOD_SHIFT),
+        "space" => (49, 0),
+        "backspace" => (51, 0),
+        "forward_delete" => (117, 0),
+        "up" => (126, 0),
+        "down" => (125, 0),
+        "left" => (123, 0),
+        "right" => (124, 0),
+        "home" => (115, 0),
+        "end" => (119, 0),
+        "pageup" | "page_up" => (116, 0),
+        "pagedown" | "page_down" => (121, 0),
+        // Safe editing, browser, and navigation Command chords
+        "cmd+a" => (0, SKYDIVE_MOD_CMD),
+        "cmd+c" => (8, SKYDIVE_MOD_CMD),
+        "cmd+v" => (9, SKYDIVE_MOD_CMD),
+        "cmd+x" => (7, SKYDIVE_MOD_CMD),
+        "cmd+z" => (6, SKYDIVE_MOD_CMD),
+        "cmd+shift+z" | "shift+cmd+z" => (6, SKYDIVE_MOD_CMD | SKYDIVE_MOD_SHIFT),
+        "cmd+f" => (3, SKYDIVE_MOD_CMD),
+        "cmd+s" => (1, SKYDIVE_MOD_CMD),
+        "cmd+r" => (15, SKYDIVE_MOD_CMD),
+        "cmd+l" => (37, SKYDIVE_MOD_CMD),
+        "cmd+t" => (17, SKYDIVE_MOD_CMD),
+        "cmd+shift+t" | "shift+cmd+t" => (17, SKYDIVE_MOD_CMD | SKYDIVE_MOD_SHIFT),
+        "cmd+w" => (13, SKYDIVE_MOD_CMD),
+        "cmd+n" => (45, SKYDIVE_MOD_CMD),
+        "cmd+[" => (33, SKYDIVE_MOD_CMD),
+        "cmd+]" => (30, SKYDIVE_MOD_CMD),
+        "cmd+=" | "cmd++" => (24, SKYDIVE_MOD_CMD),
+        "cmd+-" => (27, SKYDIVE_MOD_CMD),
+        "cmd+0" => (29, SKYDIVE_MOD_CMD),
+        "cmd+enter" => (36, SKYDIVE_MOD_CMD),
+        "cmd+left" => (123, SKYDIVE_MOD_CMD),
+        "cmd+right" => (124, SKYDIVE_MOD_CMD),
+        "cmd+up" => (126, SKYDIVE_MOD_CMD),
+        "cmd+down" => (125, SKYDIVE_MOD_CMD),
+        _ => bail!("Unsupported or unsafe key shortcut: {raw}"),
+    };
+    Ok(spec)
+}
+
+/// Convert scroll direction + magnitude (1..=10) into smooth Quartz wheel deltas `(dy, dx, steps)`.
+fn skydive_scroll_deltas(direction: &str, amount: i32) -> Result<(i32, i32, i32)> {
+    let steps = amount.clamp(1, 10);
+    let (dy, dx) = match direction.trim().to_ascii_lowercase().as_str() {
+        "up" => (2, 0),
+        "down" => (-2, 0),
+        "left" => (0, 2),
+        "right" => (0, -2),
+        _ => bail!("Unsupported scroll direction: {direction}"),
+    };
+    Ok((dy, dx, steps))
+}
+
+fn interpret_skydive_guard(code: i32, is_pointer: bool) -> Result<()> {
+    match code {
+        0 => Ok(()),
+        1 => bail!("Allow Accessibility in Desktop setup before sending desktop input."),
+        2 if is_pointer => bail!("Move Hover’s window away from the target before clicking."),
+        2 => bail!("Focus another app window before typing or pressing keys."),
+        3 => bail!("Blocked inside a password field or password manager."),
+        4 => bail!("Blocked inside an Incognito or private browser window."),
+        _ => bail!("Could not verify the target window for direct input."),
+    }
+}
+
 fn interpret_quit_status(app: &str, code: i32) -> Result<bool> {
     match code {
         1 => Ok(true),
@@ -544,6 +649,88 @@ fn live_screen_shield_blocks_vaults_and_incognito_windows() {
         Some("Password manager visible")
     );
     crate::guard::set_incognito_shield(true);
+}
+
+#[test]
+fn skydive_chord_allowlist_accepts_safe_shortcuts_and_refuses_system_chords() {
+    assert_eq!(parse_skydive_chord("enter").unwrap(), (36, 0));
+    assert_eq!(parse_skydive_chord("Return").unwrap(), (36, 0));
+    assert_eq!(parse_skydive_chord("esc").unwrap(), (53, 0));
+    assert_eq!(parse_skydive_chord("tab").unwrap(), (48, 0));
+    assert_eq!(parse_skydive_chord("shift+tab").unwrap(), (48, SKYDIVE_MOD_SHIFT));
+    assert_eq!(parse_skydive_chord("space").unwrap(), (49, 0));
+    assert_eq!(parse_skydive_chord("backspace").unwrap(), (51, 0));
+    assert_eq!(parse_skydive_chord("up").unwrap(), (126, 0));
+    assert_eq!(parse_skydive_chord("down").unwrap(), (125, 0));
+    assert_eq!(parse_skydive_chord("left").unwrap(), (123, 0));
+    assert_eq!(parse_skydive_chord("right").unwrap(), (124, 0));
+    assert_eq!(parse_skydive_chord("cmd+c").unwrap(), (8, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("Command + V").unwrap(), (9, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+w").unwrap(), (13, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+t").unwrap(), (17, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+l").unwrap(), (37, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+a").unwrap(), (0, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+z").unwrap(), (6, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+f").unwrap(), (3, SKYDIVE_MOD_CMD));
+    assert_eq!(parse_skydive_chord("cmd+r").unwrap(), (15, SKYDIVE_MOD_CMD));
+    assert_eq!(
+        parse_skydive_chord("cmd+shift+z").unwrap(),
+        (6, SKYDIVE_MOD_CMD | SKYDIVE_MOD_SHIFT)
+    );
+
+    // Explicitly dangerous or system chords must be refused
+    for forbidden in [
+        "cmd+opt+esc",
+        "cmd+option+escape",
+        "cmd+q",
+        "ctrl+cmd+q",
+        "cmd+shift+q",
+        "cmd+opt+power",
+        "power",
+        "sleep",
+        "eject",
+        "cmd+space",
+        "",
+    ] {
+        assert!(
+            parse_skydive_chord(forbidden).is_err(),
+            "expected {forbidden:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn skydive_scroll_deltas_clamp_and_validate_directions() {
+    assert_eq!(skydive_scroll_deltas("up", 4).unwrap(), (2, 0, 4));
+    assert_eq!(skydive_scroll_deltas("down", 20).unwrap(), (-2, 0, 10));
+    assert_eq!(skydive_scroll_deltas("left", 0).unwrap(), (0, 2, 1));
+    assert_eq!(skydive_scroll_deltas("right", 3).unwrap(), (0, -2, 3));
+    assert!(skydive_scroll_deltas("diagonal", 3).is_err());
+}
+
+#[test]
+fn skydive_guard_codes_report_clear_safety_messages() {
+    assert!(interpret_skydive_guard(0, true).is_ok());
+    assert!(interpret_skydive_guard(1, true)
+        .unwrap_err()
+        .to_string()
+        .contains("Accessibility"));
+    assert!(interpret_skydive_guard(2, true)
+        .unwrap_err()
+        .to_string()
+        .contains("Hover"));
+    assert!(interpret_skydive_guard(2, false)
+        .unwrap_err()
+        .to_string()
+        .contains("Focus another app"));
+    assert!(interpret_skydive_guard(3, true)
+        .unwrap_err()
+        .to_string()
+        .contains("password"));
+    assert!(interpret_skydive_guard(4, true)
+        .unwrap_err()
+        .to_string()
+        .contains("Incognito"));
 }
 
 impl DesktopDriver for Native {
@@ -704,6 +891,194 @@ impl DesktopDriver for Native {
                 ctx.bounds
             },
         })
+    }
+    fn active_display_bounds(&self) -> Result<Rect> {
+        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
+            .context("No active display available")?;
+        ensure!(ctx.bounds.valid(), "Active display bounds are invalid");
+        Ok(ctx.bounds)
+    }
+    fn skydive_pointer(&self, x: f64, y: f64, kind: &str) -> Result<()> {
+        let mode = match kind.trim().to_ascii_lowercase().as_str() {
+            "click" => 0,
+            "double_click" => 1,
+            "right_click" => 2,
+            _ => bail!("Unsupported pointer action: {kind}"),
+        };
+        ensure!(
+            self.permissions().accessibility,
+            "Allow Accessibility in Desktop setup before sending clicks."
+        );
+        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
+            .context("No active display available")?;
+        if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
+            bail!("Blocked: {reason}");
+        }
+        let (gx, gy) = map_normalized_point(ctx.bounds, x, y)?;
+        interpret_skydive_guard(unsafe { rd_skydive_point_guard(gx, gy) }, true)?;
+        let send_mouse = |event_kind: i32, count: i32| -> Result<()> {
+            ensure!(
+                unsafe { rd_mouse(event_kind, gx, gy, count) },
+                "Pointer event failed"
+            );
+            Ok(())
+        };
+        send_mouse(6, 0)?;
+        thread::sleep(Duration::from_millis(8));
+        match mode {
+            0 => {
+                send_mouse(0, 1)?;
+                thread::sleep(Duration::from_millis(8));
+                send_mouse(1, 1)?;
+            }
+            1 => {
+                send_mouse(0, 1)?;
+                send_mouse(1, 1)?;
+                thread::sleep(Duration::from_millis(20));
+                send_mouse(0, 2)?;
+                send_mouse(1, 2)?;
+            }
+            2 => {
+                send_mouse(4, 1)?;
+                thread::sleep(Duration::from_millis(8));
+                send_mouse(5, 1)?;
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+    fn skydive_type(&self, text: &str) -> Result<()> {
+        ensure!(!text.is_empty(), "Nothing to type");
+        ensure!(
+            self.permissions().accessibility,
+            "Allow Accessibility in Desktop setup before typing."
+        );
+        interpret_skydive_guard(unsafe { rd_skydive_focus_guard() }, false)?;
+        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
+            .context("No active display available")?;
+        if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
+            bail!("Blocked: {reason}");
+        }
+        if let Ok(front) = top() {
+            if let Some(reason) = live_window_shield_reason(&[front]) {
+                bail!("Blocked: {reason}");
+            }
+        }
+        let flush_batch = |batch: &mut Vec<u16>| -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            ensure!(
+                unsafe { rd_key(0, false, batch.as_ptr(), batch.len() as i32) },
+                "Key event failed"
+            );
+            batch.clear();
+            Ok(())
+        };
+        let mut batch = Vec::with_capacity(16);
+        let mut sent = 0usize;
+        for ch in text.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            if ch == '\n' {
+                flush_batch(&mut batch)?;
+                ensure!(
+                    unsafe { rd_key(36, false, std::ptr::null(), 0) },
+                    "Key event failed"
+                );
+                continue;
+            }
+            if ch == '\t' {
+                flush_batch(&mut batch)?;
+                ensure!(
+                    unsafe { rd_key(48, false, std::ptr::null(), 0) },
+                    "Key event failed"
+                );
+                continue;
+            }
+            if batch.len() + ch.len_utf16() > 16 {
+                flush_batch(&mut batch)?;
+                sent += 16;
+                if sent.is_multiple_of(64) {
+                    interpret_skydive_guard(unsafe { rd_skydive_focus_guard() }, false)?;
+                }
+            }
+            batch.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+        }
+        flush_batch(&mut batch)?;
+        Ok(())
+    }
+    fn skydive_key(&self, chord: &str) -> Result<()> {
+        let (code, flags) = parse_skydive_chord(chord)?;
+        ensure!(
+            self.permissions().accessibility,
+            "Allow Accessibility in Desktop setup before sending shortcuts."
+        );
+        interpret_skydive_guard(unsafe { rd_skydive_focus_guard() }, false)?;
+        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
+            .context("No active display available")?;
+        if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
+            bail!("Blocked: {reason}");
+        }
+        if let Ok(front) = top() {
+            if let Some(reason) = live_window_shield_reason(&[front]) {
+                bail!("Blocked: {reason}");
+            }
+        }
+        ensure!(unsafe { rd_key_flags(code, flags) }, "Key event failed");
+        Ok(())
+    }
+    fn skydive_scroll(
+        &self,
+        x: Option<f64>,
+        y: Option<f64>,
+        direction: &str,
+        amount: i32,
+    ) -> Result<()> {
+        let (dy, dx, steps) = skydive_scroll_deltas(direction, amount)?;
+        ensure!(
+            self.permissions().accessibility,
+            "Allow Accessibility in Desktop setup before scrolling."
+        );
+        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
+            .context("No active display available")?;
+        if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
+            bail!("Blocked: {reason}");
+        }
+        let (gx, gy, move_first) = match (x, y) {
+            (Some(nx), Some(ny)) => {
+                let (gx, gy) = map_normalized_point(ctx.bounds, nx, ny)?;
+                (gx, gy, true)
+            }
+            (None, None) => {
+                let (mut cx, mut cy) = (0.0, 0.0);
+                ensure!(
+                    unsafe { rd_cursor_location(&mut cx, &mut cy) },
+                    "Could not read cursor location"
+                );
+                (cx, cy, false)
+            }
+            _ => bail!("Provide both x and y coordinates or neither for scrolling"),
+        };
+        interpret_skydive_guard(unsafe { rd_skydive_point_guard(gx, gy) }, true)?;
+        if move_first {
+            ensure!(
+                unsafe { rd_mouse(6, gx, gy, 0) },
+                "Pointer event failed"
+            );
+            thread::sleep(Duration::from_millis(6));
+        }
+        for step in 0..steps {
+            if step > 0 {
+                thread::sleep(Duration::from_millis(10));
+            }
+            ensure!(
+                unsafe { rd_scroll(gx, gy, dy, dx) },
+                "Scroll event failed"
+            );
+        }
+        Ok(())
     }
     fn observe_display(&self, display: u32, pixels: bool) -> Result<Frame> {
         self.read_window(pixels, Some(display))

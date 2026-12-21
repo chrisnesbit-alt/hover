@@ -291,10 +291,155 @@ fn resolve_close_app(raw: &str) -> Option<String> {
     navigation::installed_application(target)
 }
 
+fn is_contextual_close_target(raw: &str) -> bool {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        cleaned.as_str(),
+        "it" | "that"
+            | "this"
+            | "window"
+            | "the window"
+            | "this window"
+            | "that window"
+            | "app"
+            | "the app"
+            | "this app"
+            | "that app"
+            | "application"
+            | "the application"
+            | "last"
+            | "the last app"
+            | "the last window"
+    )
+}
+
+fn infer_opened_app_from_turn(turn: &Value) -> Option<String> {
+    if turn["closed_app"] == true {
+        return None;
+    }
+    if let Some(app) = turn["app"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(app.to_owned());
+    }
+    let kind = turn["kind"].as_str().unwrap_or("");
+    if !matches!(kind, "verified_action" | "opened_app") {
+        return None;
+    }
+    let reply = turn["reply"].as_str().unwrap_or("").trim();
+    if reply.starts_with("Closed ") || reply.ends_with(" is not open.") {
+        return None;
+    }
+    if let Some(app) = reply.strip_suffix(" is in front.") {
+        let app = app.trim();
+        if !app.is_empty() && !app.contains("://") && !app.contains('\n') {
+            return Some(app.to_owned());
+        }
+    }
+    if let Some(rest) = reply.strip_prefix("Opened ").and_then(|s| s.strip_suffix('.')) {
+        if !rest.contains(" in ") && !rest.starts_with(|c: char| c.is_ascii_digit()) {
+            let candidate = rest.split(" on ").next().unwrap_or(rest).trim();
+            if !candidate.is_empty() && !candidate.contains("://") {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    if let Some(req) = turn["request"].as_str() {
+        if let Some(nav) = navigation::parse(req) {
+            if let navigation::Destination::App(app) = nav.destination {
+                return Some(app);
+            }
+        }
+    }
+    None
+}
+
+impl Chat {
+    pub(crate) fn remember_opened_app(&mut self, app: &str) {
+        let app = app.trim();
+        if app.is_empty() {
+            return;
+        }
+        if self.turns.len() == 4 {
+            self.turns.pop_front();
+        }
+        self.turns.push_back(json!({
+            "request": format!("open {app}"),
+            "reply": format!("{app} is in front."),
+            "kind": "opened_app",
+            "app": app,
+        }));
+    }
+
+    pub(crate) fn tag_latest_opened_app(&mut self, app: &str) {
+        let app = app.trim();
+        if app.is_empty() {
+            return;
+        }
+        if let Some(last) = self.turns.back_mut().and_then(Value::as_object_mut) {
+            if last.get("closed_app").and_then(Value::as_bool) != Some(true) {
+                last.insert("app".into(), json!(app));
+                return;
+            }
+        }
+        self.remember_opened_app(app);
+    }
+
+    pub(crate) fn clear_opened_app(&mut self, app: &str) {
+        let app = app.trim();
+        if app.is_empty() {
+            return;
+        }
+        for turn in self.turns.iter_mut() {
+            let matches_app = turn["app"]
+                .as_str()
+                .is_some_and(|a| a.eq_ignore_ascii_case(app))
+                || infer_opened_app_from_turn(turn)
+                    .is_some_and(|a| a.eq_ignore_ascii_case(app));
+            if matches_app {
+                if let Some(obj) = turn.as_object_mut() {
+                    obj.insert("closed_app".into(), json!(true));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn last_opened_app(&self) -> Option<String> {
+        for turn in self.turns.iter().rev() {
+            if let Some(app) = infer_opened_app_from_turn(turn) {
+                return Some(app);
+            }
+        }
+        None
+    }
+}
+
+impl Runtime {
+    pub(crate) fn remember_opened_app(&self, app: &str) {
+        self.chat.lock().unwrap().remember_opened_app(app);
+    }
+
+    pub(crate) fn clear_opened_app(&self, app: &str) {
+        self.chat.lock().unwrap().clear_opened_app(app);
+    }
+
+    pub(crate) fn last_opened_app(&self) -> Option<String> {
+        self.chat.lock().unwrap().last_opened_app()
+    }
+}
+
 pub(super) fn is_window_procedure(input: &str) -> bool {
     parse_window_procedure(input).is_some()
 }
 fn parse_window_procedure(input: &str) -> Option<WindowProcedure> {
+    parse_window_procedure_with_hint(input, None)
+}
+fn parse_window_procedure_with_hint(
+    input: &str,
+    last_opened_app: Option<&str>,
+) -> Option<WindowProcedure> {
     let q = crate::controls::command(input).to_ascii_lowercase();
     let core = crate::utterance::tail(&q);
     if let Some(rest) = core.strip_prefix("hide ") {
@@ -303,7 +448,15 @@ fn parse_window_procedure(input: &str) -> Option<WindowProcedure> {
     }
     for verb in ["close out of ", "close out ", "close down ", "close ", "quit "] {
         if let Some(rest) = core.strip_prefix(verb) {
-            return resolve_close_app(rest).map(WindowProcedure::Close);
+            if let Some(app) = resolve_close_app(rest) {
+                return Some(WindowProcedure::Close(app));
+            }
+            if is_contextual_close_target(rest) {
+                if let Some(hint) = last_opened_app.map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(WindowProcedure::Close(hint.to_owned()));
+                }
+            }
+            return None;
         }
     }
     static MAXIMIZE: LazyLock<Regex> = LazyLock::new(|| {
@@ -399,7 +552,10 @@ impl Run<'_> {
         c: &Session<'_>,
         goal: &str,
     ) -> Result<Option<Value>> {
-        let Some(proc) = parse_window_procedure(goal) else {
+        let last_opened = self
+            .chat
+            .and_then(|chat| chat.lock().unwrap().last_opened_app());
+        let Some(proc) = parse_window_procedure_with_hint(goal, last_opened.as_deref()) else {
             return Ok(None);
         };
         ensure!(
@@ -459,6 +615,9 @@ impl Run<'_> {
                 } else {
                     format!("{app} is not open.")
                 };
+                if let Some(chat) = self.chat {
+                    chat.lock().unwrap().clear_opened_app(&app);
+                }
                 self.log(
                     "complete",
                     &done,
@@ -842,5 +1001,62 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("protected app"));
+    }
+
+    #[test]
+    fn contextual_close_uses_last_opened_app_without_hijacking_tabs_or_negations() {
+        for input in [
+            "close the window",
+            "close this window",
+            "close that window",
+            "close it",
+            "close it please",
+            "Can you close the window for me please?",
+            "quit it",
+            "close the app",
+            "close out of it",
+        ] {
+            assert_eq!(
+                parse_window_procedure(input),
+                None,
+                "without hint, should not parse: {input}"
+            );
+            assert_eq!(
+                parse_window_procedure_with_hint(input, Some("System Settings")),
+                Some(WindowProcedure::Close("System Settings".into())),
+                "with hint, expected Close(System Settings) for: {input}"
+            );
+        }
+
+        // Explicit app names still win over the last_opened_app hint.
+        assert_eq!(
+            parse_window_procedure_with_hint("close Notes", Some("System Settings")),
+            Some(WindowProcedure::Close("Notes".into()))
+        );
+
+        // Tabs, plural pronouns, negations, and questions are never hijacked even with a hint.
+        for rejected in [
+            "close this tab",
+            "close those tabs",
+            "close them",
+            "close the tabs you just opened",
+            "Don't close the window",
+            "Don't close it",
+            "How do I close it?",
+        ] {
+            assert_eq!(
+                parse_window_procedure_with_hint(rejected, Some("System Settings")),
+                None,
+                "should never match even with hint: {rejected}"
+            );
+        }
+
+        // Chat session tracking remembers and clears opened apps cleanly.
+        let mut chat = Chat::default();
+        assert_eq!(chat.last_opened_app(), None);
+        chat.remember_opened_app("System Settings");
+        assert_eq!(chat.last_opened_app().as_deref(), Some("System Settings"));
+        chat.clear_opened_app("System Settings");
+        assert_eq!(chat.last_opened_app(), None);
     }
 }

@@ -6,6 +6,14 @@ import { tools as voiceTools } from './voice-tools.js'
 const stop = 'pause_or_stop_agent'
 const tools = new Set(voiceTools)
 const open = (channel) => channel?.readyState === 'open'
+const STALL_WINDOW_MS = 25000
+const STALL_THRESHOLD = 3
+const WAITING_FILLER_RE =
+  /\b(?:still waiting|waiting (?:on|for) (?:confirmation|the confirmation|a response|a result|it to finish|that to finish)|taking a (?:second|moment|sec|little while|bit)|let you know (?:the |as soon as )?(?:moment|second|minute)|(?:hold|hang) on (?:just )?a (?:second|moment|sec)|give (?:it|me) (?:just )?a (?:second|moment|sec)|still (?:working on|checking on|processing) (?:it|that))\b/i
+
+export function isWaitingFiller(text) {
+  return typeof text === 'string' && WAITING_FILLER_RE.test(text)
+}
 async function waitForClose(done, delay) {
   let timeout
   try {
@@ -73,6 +81,8 @@ export class DuplexPeer {
     this.speakingUntil = 0
     this.captions = new Captions()
     this.pending = new Map()
+    this.activeTools = 0
+    this.stallHits = []
     this.done = new Promise((resolve) => {
       this.completed = resolve
     })
@@ -272,8 +282,40 @@ export class DuplexPeer {
     // Only audio at the point of playback tells us who is speaking.
     if (event.event_type.startsWith('output.transcript.')) {
       const caption = this.captions.read(event)
-      if (caption) this.receive(caption)
+      if (caption) {
+        this.receive(caption)
+        this.trackStall(caption)
+      }
     }
+  }
+  trackStall(caption, now = Date.now()) {
+    if (!caption || caption.type !== 'text') return false
+    if (caption.role === 'user') {
+      this.stallHits = []
+      return false
+    }
+    if (caption.role !== 'agent') return false
+    if (this.pending.size > 0 || this.activeTools > 0) {
+      this.stallHits = []
+      return false
+    }
+    if (!isWaitingFiller(caption.text)) {
+      this.stallHits = []
+      return false
+    }
+    this.stallHits = this.stallHits.filter((t) => now - t <= STALL_WINDOW_MS)
+    this.stallHits.push(now)
+    if (this.stallHits.length >= STALL_THRESHOLD) {
+      this.stallHits = []
+      this.diag(
+        'duplex_stall_detected',
+        '',
+        '',
+        '3+ consecutive idle waiting transcripts within 25s with no active tool',
+      )
+      return true
+    }
+    return false
   }
   async invoke(event) {
     const name = event?.name
@@ -296,6 +338,7 @@ export class DuplexPeer {
       )
       return
     }
+    this.stallHits = []
     this.diag('function_call_received', name, callId, '')
     if (name === stop) {
       this.toolGeneration++
@@ -304,6 +347,7 @@ export class DuplexPeer {
     const generation = this.toolGeneration
     const reply = { event_type: 'function_result', call_id: callId, name, is_error: false }
     let preIpc = true
+    this.activeTools++
     try {
       if (!tools.has(name)) throw Error('Unsupported tool')
       if (name !== stop && this.muted) throw Error('Microphone is muted')
@@ -338,6 +382,8 @@ export class DuplexPeer {
       const detail = message || 'Tool failed'
       reply.result = { error: detail }
       this.diag('function_call_error', name, callId, detail, preIpc)
+    } finally {
+      this.activeTools = Math.max(0, this.activeTools - 1)
     }
     if (this.ending || generation !== this.toolGeneration) return
     if (this.direct) return this.direct.input('duplex_result', JSON.stringify(reply))
@@ -469,6 +515,7 @@ export class DuplexPeer {
     leg.pc.ontrack = leg.pc.onconnectionstatechange = leg.pc.ondatachannel = null
     leg.pc.close()
     this.captions.streams.clear()
+    this.stallHits = []
   }
   async end() {
     if (this.ending) return
@@ -477,6 +524,7 @@ export class DuplexPeer {
     const leg = this.leg
     if (leg?.speaker) leg.speaker.muted = true
     this.pending.clear()
+    this.stallHits = []
     this.direct?.end()
     this.input?.close()
     this.context?.close().catch(() => {})

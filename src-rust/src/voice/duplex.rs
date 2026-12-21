@@ -169,11 +169,12 @@ mod tests {
         assert_eq!(config["generation_config"]["thinking_level"], "medium");
         let sys = config["system_instruction"].as_str().unwrap();
         assert!(
-            sys.len() <= 2100,
+            sys.len() <= 2300,
             "duplex system instruction should stay concise (got {} chars)",
             sys.len()
         );
         for phrase in [
+            "skydive_act",
             "point_on_screen",
             "draw",
             "run_desktop_task",
@@ -213,6 +214,12 @@ mod tests {
                 assert_eq!(tool["parameters"]["properties"]["x"]["type"], "number");
                 assert_eq!(tool["parameters"]["properties"]["y"]["type"], "number");
                 assert_eq!(tool["parameters"]["properties"]["style"]["type"], "string");
+            }
+            if name == "skydive_act" {
+                assert_eq!(tool["parameters"]["properties"]["action"]["type"], "string");
+                assert_eq!(tool["parameters"]["properties"]["x"]["type"], "number");
+                assert_eq!(tool["parameters"]["properties"]["y"]["type"], "number");
+                assert_eq!(tool["parameters"]["properties"]["amount"]["type"], "number");
             }
         }
     }

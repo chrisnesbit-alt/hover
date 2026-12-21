@@ -42,10 +42,11 @@ pub(crate) fn instructions(native: bool) -> String {
         concat!(
             "You are Hover, a warm, concise voice copilot. Follow only the user's latest correction; keep relative dates as spoken unless asked to calculate a date. ",
             "HARD RULE: NEVER say an action is running, closing, or completed without invoking the tool and receiving its verified function_result; report only verified results or tool errors. ",
-            "For open, close, quit, click, type, browse, shop, workflows, or any Mac change, ALWAYS call run_desktop_task immediately with the full goal, constraints, and display wording. Your screen means the display with the Hover widget. ",
+            "When Live Screen is on and the target is directly visible on screen, prefer skydive_act for fast direct click, double_click, right_click, type, key, scroll, open_app, or close_app. ",
+            "Use run_desktop_task for complex multi-step workflows, web browsing, shopping, display placement, or when Live Screen is off (include the full goal, constraints, and display wording for open, close, quit, or Mac changes). Your screen means the display with the Hover widget. ",
             "For a named website or browser service (open, use, or ask), send the full request and destination to run_desktop_task; pass names exactly as heard, even if misspelled. Use research_with_firecrawl for unqualified web research. ",
             "Hover tracks verified desktop changes in-call; forward follow-ups ('it', 'them') to run_desktop_task. Opening several links, results, or headlines means the current page unless another site is named. ",
-            "You CAN draw via point_on_screen (x,y 0.0..1.0 or 0..1000, optional w,h, style 'circle'|'box'|'arrow', label): for draw, circle, box, highlight, or point on screen/1 FPS video, ALWAYS call point_on_screen—never refuse. ",
+            "You CAN draw via point_on_screen (x,y 0.0..1.0 or 0..1000, optional w,h, style 'circle'|'box'|'arrow', label) without clicking: for draw, circle, box, highlight, or point on screen/1 FPS video, ALWAYS call point_on_screen—never refuse. ",
             "Changing how an image looks means adjusting the current Studio image, not generating a new one. {} ",
             "Use inspect_screen for window text/layout, save_memory/recall_memory for facts (save a memory request once and confirm briefly), and pause_or_stop_agent to stop. ",
             "Continue through short acknowledgements; when interrupted with a new question, answer directly. ",
@@ -102,11 +103,45 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
             | "Unexpected tool argument"
             | "Invalid tool input"
             | "Missing image prompt"
+            | "Unsupported or restricted key shortcut"
     ) {
         return Some(("tool_input", "The tool needs corrected arguments. Use its specified fields and preserve the user's request."));
     }
-    if !matches!(name, "inspect_screen" | "run_desktop_task") {
+    if !matches!(name, "inspect_screen" | "run_desktop_task" | "skydive_act") {
         return None;
+    }
+    if name == "skydive_act" {
+        if message.starts_with("Desktop control is paused in Background mode") {
+            return Some((
+                "background_mode",
+                "Desktop control is paused in Background mode.",
+            ));
+        }
+        if message.starts_with("Switch to YOLO mode") {
+            return Some((
+                "safety_mode",
+                "Switch to YOLO mode or approve in Hover for direct clicks.",
+            ));
+        }
+        if message.starts_with("No recently opened app") {
+            return Some((
+                "desktop_target",
+                "No recently opened app to close. Specify the app name.",
+            ));
+        }
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("protected")
+            || lower.contains("password")
+            || lower.contains("vault")
+            || lower.contains("incognito")
+            || lower.contains("private")
+            || lower.contains("shield")
+        {
+            return Some((
+                "protected_surface",
+                "Blocked by privacy shield: Hover will not interact with password fields, vaults, or private windows.",
+            ));
+        }
     }
     if message.starts_with("Allow Accessibility for Hover")
         || message.starts_with("Open Desktop setup to allow Accessibility")
@@ -188,6 +223,8 @@ fn receipt(name: &str, result: &Result<Value>) -> &'static str {
         "run_desktop_task" if v["matches"].is_array() => "searched",
         "inspect_screen" if v["answer"].is_string() => "inspected",
         "point_on_screen" if v["shown"] == true => "pointed",
+        "skydive_act" if v["preview"] == true => "preview",
+        "skydive_act" if v["ok"] == true => "acted",
         "research_with_firecrawl" => "research",
         _ => "returned",
     }
@@ -218,7 +255,7 @@ struct Call {
     chat: Arc<Mutex<Chat>>,
     ready: bool,
     video_gate: vision::VideoGate,
-    screen_vision: Option<(u64, CancellationToken)>,
+    screen_vision: Option<(u64, CancellationToken, Arc<tokio::sync::Notify>)>,
     screen_vision_seq: u64,
 }
 
@@ -829,6 +866,18 @@ impl Voice {
             "voice",
             json!({"id":id,"type":"tool","callId":permit.call_id,"name":name,"ok":result.is_ok(),"receipt":receipt_code}),
         );
+        if let Ok(ref val) = result {
+            let mutated = match name {
+                "skydive_act" => val["ok"] == true && val["preview"] != true,
+                "run_desktop_task" => {
+                    val.get("proposed").is_none() && val["clarification"] != true
+                }
+                _ => false,
+            };
+            if mutated {
+                self.schedule_post_action_refresh(id);
+            }
+        }
         result
     }
 
@@ -1260,6 +1309,32 @@ mod tests {
         assert_eq!(
             receipt("recall_memory", &Ok(json!({"matches":[]}))),
             "searched"
+        );
+        assert_eq!(
+            receipt("skydive_act", &Ok(json!({"ok":true,"action":"click"}))),
+            "acted"
+        );
+        assert_eq!(
+            receipt("skydive_act", &Ok(json!({"ok":true,"preview":true}))),
+            "preview"
+        );
+        assert_eq!(
+            access_error(
+                "skydive_act",
+                &anyhow::anyhow!("Desktop control is paused in Background mode")
+            )
+            .unwrap()
+            .0,
+            "background_mode"
+        );
+        assert_eq!(
+            access_error(
+                "skydive_act",
+                &anyhow::anyhow!("Switch to YOLO mode or approve in Hover for direct clicks")
+            )
+            .unwrap()
+            .0,
+            "safety_mode"
         );
     }
     #[tokio::test]
@@ -1730,10 +1805,17 @@ mod tests {
                 .as_str()
                 .unwrap();
             assert!(system_text.contains("point_on_screen"));
+            assert!(system_text.contains("skydive_act"));
             assert!(system_text.contains("draw"));
             let point = tools.iter().find(|t| t["name"] == "point_on_screen").unwrap();
             for key in ["x", "y", "w", "h", "label", "style"] {
                 assert!(point["parameters"]["properties"][key]["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.is_empty()));
+            }
+            let act = tools.iter().find(|t| t["name"] == "skydive_act").unwrap();
+            for key in ["action", "x", "y", "text", "key", "direction", "amount", "app", "label"] {
+                assert!(act["parameters"]["properties"][key]["description"]
                     .as_str()
                     .is_some_and(|d| !d.is_empty()));
             }
@@ -2049,13 +2131,15 @@ mod tests {
         let duplex = instructions(false);
         for (label, text) in [("native", &native), ("duplex", &duplex)] {
             assert!(
-                text.len() <= 2100,
+                text.len() <= 2300,
                 "{label} instructions too long: {} chars",
                 text.len()
             );
             for phrase in [
+                "skydive_act",
                 "run_desktop_task",
                 "point_on_screen",
+                "without clicking",
                 "function_result",
                 "draw",
                 "circle",
@@ -2091,5 +2175,166 @@ mod tests {
         assert!(native.contains("control_app_ui"));
         assert!(!native.contains("Wait for it to reconnect without calling a tool"));
         assert!(duplex.contains("Hover handles explicit requests to change its speaking voice locally. Wait for it to reconnect without calling a tool."));
+    }
+
+    #[tokio::test]
+    async fn voice_call_tracks_last_opened_app_across_skydive_act_and_close_the_window_and_refreshes_vision() {
+        use crate::{
+            guard::Interlock,
+            model::{Action, Frame, Mode, Permissions, Rect, WindowInfo},
+            platform::{DesktopDriver, LiveScreenFrame},
+        };
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CallSkydiveDriver {
+            open_apps: Mutex<Vec<String>>,
+            captures: AtomicUsize,
+        }
+        impl DesktopDriver for CallSkydiveDriver {
+            fn supports(&self) -> crate::platform::Capabilities {
+                crate::platform::Capabilities::everything()
+            }
+            fn permissions(&self) -> Permissions {
+                Permissions {
+                    capture: true,
+                    accessibility: true,
+                    monitor: true,
+                    monitor_allowed: true,
+                    microphone: true,
+                    camera: true,
+                }
+            }
+            fn permissions_page(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn observe(&self, _: bool) -> Result<Frame> {
+                bail!("unused")
+            }
+            fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+                Ok(())
+            }
+            fn dispatch(&self, _: &WindowInfo, _: &Action, _: &Interlock, _: u64) -> Result<()> {
+                bail!("unused")
+            }
+            fn open_app(&self, app: &str) -> Result<()> {
+                self.open_apps.lock().unwrap().push(app.to_owned());
+                Ok(())
+            }
+            fn close_app(&self, app: &str) -> Result<bool> {
+                let mut open = self.open_apps.lock().unwrap();
+                if let Some(pos) = open.iter().position(|a| a.eq_ignore_ascii_case(app)) {
+                    open.remove(pos);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            fn skydive_pointer(&self, _: f64, _: f64, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn capture_live_screen(&self, _: u32, _: usize) -> Result<LiveScreenFrame> {
+                self.captures.fetch_add(1, Ordering::Relaxed);
+                Ok(LiveScreenFrame {
+                    jpeg: STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9]),
+                    shielded: false,
+                    reason: String::new(),
+                    display_bounds: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 1440.0,
+                        h: 900.0,
+                    },
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Arc::new(CallSkydiveDriver {
+            open_apps: Mutex::new(vec![]),
+            captures: AtomicUsize::new(0),
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Arc::new(
+            Runtime::new(
+                dir.path().into(),
+                driver.clone(),
+                Keys::default(),
+                Prefs {
+                    voice: Speech::Gemini4,
+                    embedding: false,
+                    ..Prefs::default()
+                },
+                Arc::new(Network),
+                Arc::new(move |kind, _payload| {
+                    if kind == "vision_frame" {
+                        let _ = tx.send(Instant::now());
+                    }
+                }),
+            )
+            .unwrap(),
+        );
+        *rt.mode.lock().unwrap() = Mode::Yolo;
+
+        let voice = Voice::default();
+        let mut opening = voice.reserve(&rt, Speech::Gemini4, Uuid::new_v4()).unwrap();
+        let (send, _out) = mpsc::channel(4);
+        {
+            let mut lock = voice.call.lock().unwrap();
+            let call = lock.as_mut().unwrap();
+            call.send = Some(send);
+            call.ready = true;
+        }
+        opening.connected = true;
+        let id = opening.id.clone();
+
+        voice.set_screen_vision(rt.clone(), id.clone(), true).unwrap();
+        // Wait for initial tick-0 frame.
+        let t1 = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Open System Settings via skydive_act; should record last_opened_app AND trigger early refresh.
+        let opened = voice
+            .tool(
+                &rt,
+                &id,
+                "open-settings",
+                "skydive_act",
+                json!({"action": "open_app", "app": "System Settings"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened["ok"], true);
+        assert_eq!(opened["app"], "System Settings");
+
+        let t2 = timeout(Duration::from_millis(850), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let gap = t2.saturating_duration_since(t1);
+        assert!(
+            gap >= Duration::from_millis(320) && gap < Duration::from_millis(850),
+            "expected debounced post-action refresh in 350..850 ms, got {gap:?}"
+        );
+
+        // Contextual follow-up via run_desktop_task("close the window") closes System Settings immediately.
+        let closed = voice
+            .tool(
+                &rt,
+                &id,
+                "close-followup",
+                "run_desktop_task",
+                json!({"goal": "close the window"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(closed["closed"], true);
+        assert_eq!(closed["message"], "Closed System Settings.");
+        assert!(driver.open_apps.lock().unwrap().is_empty());
+
+        voice.set_screen_vision(rt.clone(), &id, false).unwrap();
+        assert!(voice.close_id(&id));
     }
 }

@@ -11,6 +11,7 @@ const outcomes = {
   inspected: 'Screen inspected',
   pointed: 'Highlighted on screen',
   annotated: 'Highlighted on screen',
+  acted: 'Direct action sent',
   research: 'Firecrawl sources ready',
   indexed: 'Firecrawl search only · Reviews unconfirmed',
   blocked: 'Store unavailable',
@@ -20,6 +21,7 @@ const names = {
   recall_memory: 'Search Memory',
   inspect_screen: 'Read screen',
   point_on_screen: 'Point on screen',
+  skydive_act: 'Direct action',
   run_desktop_task: 'Desktop task',
   research_with_firecrawl: 'Research',
   control_app_ui: 'Open panel',
@@ -58,7 +60,7 @@ export function voiceLine(event) {
     const cancelled = event.type === 'tool_cancelled'
     const access =
       !cancelled &&
-      ['inspect_screen', 'run_desktop_task'].includes(event.name) &&
+      ['inspect_screen', 'run_desktop_task', 'skydive_act'].includes(event.name) &&
       Object.hasOwn(accessMessages, event.receipt) &&
       accessMessages[event.receipt]
     return {

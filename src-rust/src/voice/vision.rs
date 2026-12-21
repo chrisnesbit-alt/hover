@@ -19,6 +19,12 @@ pub(crate) const MAX_LIVE_SCREEN_EDGE: u32 = 1280;
 pub(crate) const MAX_LIVE_SCREEN_BYTES: usize = 44_000;
 /// Allow minor timer jitter around 1 FPS while rejecting burst frames.
 pub(crate) const MIN_VIDEO_INTERVAL: Duration = Duration::from_millis(900);
+/// Minimum safe spacing for an immediate post-action screen refresh frame so
+/// Gemini Live / WebRTC DataChannel is never flooded.
+pub(crate) const MIN_SCREEN_REFRESH_GAP: Duration = Duration::from_millis(350);
+/// Brief settle delay after a mutating desktop action before capturing the
+/// refreshed screen frame.
+pub(crate) const POST_ACTION_SETTLE_DELAY: Duration = Duration::from_millis(150);
 const MAX_CONSECUTIVE_CAPTURE_ERRORS: usize = 5;
 
 /// Validate a non-empty base64-encoded JPEG frame within the 64 KiB cap.
@@ -49,22 +55,78 @@ pub(crate) fn validate_jpeg_b64(payload: &str) -> Result<()> {
 #[derive(Default)]
 pub(crate) struct VideoGate {
     last: Option<Instant>,
+    refresh_armed: bool,
 }
 
 impl VideoGate {
+    pub(crate) fn arm_refresh(&mut self) {
+        self.refresh_armed = true;
+    }
+
     pub(crate) fn allow(&mut self, now: Instant) -> bool {
+        let min_gap = if self.refresh_armed {
+            MIN_SCREEN_REFRESH_GAP
+        } else {
+            MIN_VIDEO_INTERVAL
+        };
         if self
             .last
-            .is_some_and(|prev| now.saturating_duration_since(prev) < MIN_VIDEO_INTERVAL)
+            .is_some_and(|prev| now.saturating_duration_since(prev) < min_gap)
         {
             return false;
         }
         self.last = Some(now);
+        self.refresh_armed = false;
         true
     }
 }
 
 impl Voice {
+    /// Request an immediate guarded screen capture on the active voice session
+    /// (if live screen vision is running). Debounced to `MIN_SCREEN_REFRESH_GAP`
+    /// inside the vision loop so frames never flood the transport.
+    pub fn trigger_screen_refresh(&self) -> bool {
+        let notify = {
+            let state = self.call.lock().unwrap();
+            state
+                .as_ref()
+                .and_then(|call| call.screen_vision.as_ref())
+                .filter(|(_, tok, _)| !tok.is_cancelled())
+                .map(|(_, _, notify)| notify.clone())
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Wait briefly (`POST_ACTION_SETTLE_DELAY`) for the UI to settle after a
+    /// mutating desktop action, then trigger an immediate guarded screen frame.
+    pub(crate) fn schedule_post_action_refresh(&self, id: &str) {
+        let handle = {
+            let state = self.call.lock().unwrap();
+            state
+                .as_ref()
+                .filter(|call| call.id == id)
+                .and_then(|call| call.screen_vision.as_ref())
+                .filter(|(_, tok, _)| !tok.is_cancelled())
+                .map(|(_, tok, notify)| (tok.clone(), notify.clone()))
+        };
+        if let Some((token, notify)) = handle {
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {}
+                    _ = tokio::time::sleep(POST_ACTION_SETTLE_DELAY) => {
+                        notify.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
     /// Start or stop the native guarded 1 FPS screen-vision capture loop for an
     /// active voice session. Automatically cancels when the call ends.
     pub fn set_screen_vision(
@@ -82,7 +144,7 @@ impl Voice {
                     .filter(|c| c.id == id)
                     .and_then(|call| {
                         let prev = call.screen_vision.take();
-                        if let Some((_, tok)) = &prev {
+                        if let Some((_, tok, _)) = &prev {
                             tok.cancel();
                         }
                         prev
@@ -104,7 +166,7 @@ impl Voice {
         }
 
         rt.preferences().require_network()?;
-        let (seq, token) = {
+        let (seq, token, refresh) = {
             let mut state = self.call.lock().unwrap();
             let call = state
                 .as_mut()
@@ -117,15 +179,16 @@ impl Voice {
             if call
                 .screen_vision
                 .as_ref()
-                .is_some_and(|(_, tok)| !tok.is_cancelled())
+                .is_some_and(|(_, tok, _)| !tok.is_cancelled())
             {
                 return Ok(());
             }
             call.screen_vision_seq = call.screen_vision_seq.wrapping_add(1);
             let seq = call.screen_vision_seq;
             let token = call.life.child_token();
-            call.screen_vision = Some((seq, token.clone()));
-            (seq, token)
+            let refresh = Arc::new(tokio::sync::Notify::new());
+            call.screen_vision = Some((seq, token.clone(), refresh.clone()));
+            (seq, token, refresh)
         };
 
         rt.event(
@@ -140,7 +203,7 @@ impl Voice {
 
         let owner = self.clone();
         tokio::spawn(async move {
-            run_screen_vision(owner, rt, id, seq, token).await;
+            run_screen_vision(owner, rt, id, seq, token, refresh).await;
         });
         Ok(())
     }
@@ -152,17 +215,37 @@ async fn run_screen_vision(
     id: String,
     seq: u64,
     token: CancellationToken,
+    refresh: Arc<tokio::sync::Notify>,
 ) {
     let mut tick = interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_shield: Option<(bool, String)> = Some((false, String::new()));
+    let mut last_sent: Option<Instant> = None;
     let mut consecutive_errors: usize = 0;
 
     loop {
+        let mut triggered = false;
         tokio::select! {
             biased;
             _ = token.cancelled() => break,
+            _ = refresh.notified() => {
+                triggered = true;
+            }
             _ = tick.tick() => {}
+        }
+        if triggered {
+            if let Some(prev) = last_sent {
+                let elapsed = prev.elapsed();
+                if elapsed < MIN_SCREEN_REFRESH_GAP {
+                    let wait = MIN_SCREEN_REFRESH_GAP - elapsed;
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => break,
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+            }
+            tick.reset();
         }
         if !owner.current(&id) {
             break;
@@ -197,6 +280,13 @@ async fn run_screen_vision(
                 } else {
                     continue;
                 };
+                if triggered && !shielded {
+                    let mut state = owner.call.lock().unwrap();
+                    if let Some(call) = state.as_mut().filter(|c| c.id == id) {
+                        call.video_gate.arm_refresh();
+                    }
+                }
+                last_sent = Some(Instant::now());
                 rt.event(
                     "vision_frame",
                     json!({
@@ -243,7 +333,7 @@ async fn run_screen_vision(
                 if call
                     .screen_vision
                     .as_ref()
-                    .is_some_and(|(active_seq, _)| *active_seq == seq)
+                    .is_some_and(|(active_seq, _, _)| *active_seq == seq)
                 {
                     call.screen_vision = None;
                     true
@@ -312,6 +402,13 @@ mod tests {
         assert!(!gate.allow(t0 + Duration::from_millis(850)));
         assert!(gate.allow(t0 + Duration::from_secs(1)));
         assert!(!gate.allow(t0 + Duration::from_millis(1200)));
+
+        // Armed post-action refresh permits one early frame at >= 350 ms, then restores 900 ms guard.
+        gate.arm_refresh();
+        assert!(!gate.allow(t0 + Duration::from_millis(1250)));
+        assert!(gate.allow(t0 + Duration::from_millis(1360)));
+        assert!(!gate.allow(t0 + Duration::from_millis(1800)));
+        assert!(gate.allow(t0 + Duration::from_millis(2300)));
     }
 
     struct MockVisionDriver {
@@ -436,5 +533,79 @@ mod tests {
         assert_eq!(kind4, "vision_state");
         assert_eq!(state3["screen"], false);
         assert_eq!(state3["shielded"], false);
+    }
+
+    #[tokio::test]
+    async fn trigger_screen_refresh_fires_early_and_debounces_to_minimum_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Arc::new(MockVisionDriver {
+            shielded: AtomicBool::new(false),
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Arc::new(
+            Runtime::new(
+                dir.path().into(),
+                driver,
+                Keys::default(),
+                Prefs {
+                    voice: Speech::Gemini4,
+                    embedding: false,
+                    ..Prefs::default()
+                },
+                Arc::new(Network),
+                Arc::new(move |kind, payload| {
+                    if kind == "vision_frame" {
+                        let _ = tx.send((Instant::now(), payload));
+                    }
+                }),
+            )
+            .unwrap(),
+        );
+
+        let voice = Voice::default();
+        assert!(!voice.trigger_screen_refresh());
+
+        let mut opening = voice.reserve(&rt, Speech::Gemini4, Uuid::new_v4()).unwrap();
+        let (send, _out) = mpsc::channel(4);
+        {
+            let mut lock = voice.call.lock().unwrap();
+            let call = lock.as_mut().unwrap();
+            call.send = Some(send);
+            call.ready = true;
+        }
+        opening.connected = true;
+        let id = opening.id.clone();
+
+        voice.set_screen_vision(rt.clone(), id.clone(), true).unwrap();
+
+        // First frame arrives immediately on tick 0.
+        let (t1, f1) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f1["shielded"], false);
+        assert!(!f1["jpeg"].as_str().unwrap().is_empty());
+
+        // Trigger multiple rapid refreshes right after frame 1; should coalesce and
+        // enforce at least MIN_SCREEN_REFRESH_GAP (350 ms), while still firing well
+        // before the normal 1000 ms periodic tick.
+        assert!(voice.trigger_screen_refresh());
+        assert!(voice.trigger_screen_refresh());
+        let (t2, f2) = tokio::time::timeout(Duration::from_millis(800), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f2["shielded"], false);
+        let gap = t2.saturating_duration_since(t1);
+        assert!(
+            gap >= Duration::from_millis(320),
+            "refresh fired too quickly ({gap:?}), must enforce >= 350 ms gap"
+        );
+        assert!(
+            gap < Duration::from_millis(850),
+            "refresh did not fire earlier than 1 FPS tick ({gap:?})"
+        );
+
+        voice.set_screen_vision(rt.clone(), &id, false).unwrap();
     }
 }

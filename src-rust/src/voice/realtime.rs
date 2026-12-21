@@ -461,6 +461,7 @@ impl Captions {
                         call["name"].as_str(),
                         Some(
                             STOP | "run_desktop_task"
+                                | "skydive_act"
                                 | "research_with_firecrawl"
                                 | "generate_image"
                         )

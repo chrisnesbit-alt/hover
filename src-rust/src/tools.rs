@@ -2,14 +2,15 @@
 //! as discovery. No transport can opt itself into another origin's permissions.
 use crate::{
     engine::{Chat, Runtime},
-    model::{short, Origin},
+    guard::Interlock,
+    model::{short, Mode, Origin, WindowInfo},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use uuid::Uuid;
 
-pub const TOOLS:[(&str,&str,&str);7]=[
+pub const TOOLS:[(&str,&str,&str);8]=[
     ("run_desktop_task","Carry out a desktop action or follow-up, including opening, closing, or quitting apps and windows, browsing, clicking, typing, and workflows. Preserve the speaker's goal, constraints, and references.","goal"),
     ("research_with_firecrawl","Search public web pages, scrape a URL, or build a dataset.","query_or_url"),
     ("inspect_screen","Answer a question about the active window or display layout without taking an action. Preserve the requested display.","question"),
@@ -20,9 +21,16 @@ pub const TOOLS:[(&str,&str,&str);7]=[
         "point_on_screen",
         "Draw a visible circle, box, highlight, or pointer arrow directly on the user's screen overlay without moving the cursor. Always call this tool whenever asked to draw around, circle, box, outline, highlight, show, or point to anything on screen.",
         "",
+    ),
+    (
+        "skydive_act",
+        "Execute a fast direct Mac action when Live Screen is on: click, double_click, right_click, type, key, scroll, open_app, or close_app on the active display.",
+        "",
     )
 ];
 pub const OVERLAY_ANNOTATE_TTL_MS: u64 = 5500;
+pub const SKYDIVE_CLICK_FLASH_TTL_MS: u64 = 900;
+pub const SKYDIVE_PREVIEW_TTL_MS: u64 = 2500;
 pub fn fish_tool(index: usize) -> Value {
     let (name, description, arg) = TOOLS[index];
     let mut props = json!({});
@@ -89,6 +97,61 @@ pub fn fish_tool(index: usize) -> Value {
         });
         required.push("x");
         required.push("y");
+    }
+    if name == "skydive_act" {
+        props["action"] = json!({
+            "type": "string",
+            "enum": ["click", "double_click", "right_click", "type", "key", "scroll", "open_app", "close_app"],
+            "description": "Direct desktop action to execute: click, double_click, right_click, type, key, scroll, open_app, or close_app."
+        });
+        props["x"] = json!({
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "description": "Horizontal coordinate on the active display (0.0 left to 1.0 right, or 0 to 1000 normalized units). Required for click, double_click, right_click; optional for scroll."
+        });
+        props["y"] = json!({
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "description": "Vertical coordinate on the active display (0.0 top to 1.0 bottom, or 0 to 1000 normalized units). Required for click, double_click, right_click; optional for scroll."
+        });
+        props["text"] = json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 400,
+            "description": "Plain non-sensitive text to type into the focused field (for action='type', max 400 chars)."
+        });
+        props["key"] = json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40,
+            "description": "Key or safe shortcut chord to press (for action='key', e.g. 'enter', 'escape', 'tab', 'space', 'backspace', 'cmd+c', 'cmd+v', 'cmd+w', 'cmd+t', 'cmd+l', 'cmd+a', 'cmd+z', 'up', 'down', 'left', 'right')."
+        });
+        props["direction"] = json!({
+            "type": "string",
+            "enum": ["up", "down", "left", "right"],
+            "description": "Scroll direction for action='scroll': 'up', 'down', 'left', or 'right'."
+        });
+        props["amount"] = json!({
+            "type": "number",
+            "minimum": 1,
+            "maximum": 10,
+            "description": "Scroll magnitude from 1 to 10 (default 4) for action='scroll'."
+        });
+        props["app"] = json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+            "description": "Application name for open_app or close_app (e.g. 'System Settings', 'Safari', or 'last'/'' for close_app to close the last opened app in this call)."
+        });
+        props["label"] = json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "description": "Optional short description of the target for the visual click ring and receipt."
+        });
+        required.push("action");
     }
     json!({"tool_type":"client","name":name,"description":description,"parameter_mode":"strict","expects_response":true,
         "parameters":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
@@ -223,9 +286,370 @@ fn parse_point_on_screen<'a>(args: &'a Value) -> Result<PointAnnotation<'a>> {
     })
 }
 
+const DEFAULT_SCROLL_AMOUNT: i32 = 4;
+
+#[derive(Debug, PartialEq)]
+enum SkydiveAction<'a> {
+    Pointer {
+        kind: &'static str,
+        x: f64,
+        y: f64,
+    },
+    Type {
+        text: &'a str,
+    },
+    Key {
+        chord: String,
+    },
+    Scroll {
+        x: Option<f64>,
+        y: Option<f64>,
+        direction: &'static str,
+        amount: i32,
+    },
+    OpenApp {
+        app: String,
+    },
+    CloseApp {
+        app: Option<String>,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+struct SkydiveAct<'a> {
+    action: SkydiveAction<'a>,
+    label: &'a str,
+}
+
+impl<'a> SkydiveAct<'a> {
+    fn action_name(&self) -> &'static str {
+        match &self.action {
+            SkydiveAction::Pointer { kind, .. } => kind,
+            SkydiveAction::Type { .. } => "type",
+            SkydiveAction::Key { .. } => "key",
+            SkydiveAction::Scroll { .. } => "scroll",
+            SkydiveAction::OpenApp { .. } => "open_app",
+            SkydiveAction::CloseApp { .. } => "close_app",
+        }
+    }
+
+    fn coords(&self) -> Option<(f64, f64)> {
+        match &self.action {
+            SkydiveAction::Pointer { x, y, .. } => Some((*x, *y)),
+            SkydiveAction::Scroll {
+                x: Some(x),
+                y: Some(y),
+                ..
+            } => Some((*x, *y)),
+            _ => None,
+        }
+    }
+
+    fn primary_text(&self) -> &'a str {
+        match &self.action {
+            SkydiveAction::Type { text } => text,
+            _ => self.label,
+        }
+    }
+}
+
+fn parse_optional_xy(
+    obj: &serde_json::Map<String, Value>,
+    required: bool,
+) -> Result<Option<(f64, f64)>> {
+    let raw_x = obj.get("x").filter(|v| !v.is_null());
+    let raw_y = obj.get("y").filter(|v| !v.is_null());
+    match (raw_x, raw_y) {
+        (None, None) => {
+            ensure!(!required, "Invalid tool input");
+            Ok(None)
+        }
+        (Some(vx), Some(vy)) => {
+            let rx = raw_coord(vx)?;
+            let ry = raw_coord(vy)?;
+            let thousand_scale = rx > 1.0 || ry > 1.0;
+            let x = if thousand_scale { rx / 1000.0 } else { rx };
+            let y = if thousand_scale { ry / 1000.0 } else { ry };
+            Ok(Some((x, y)))
+        }
+        _ => bail!("Invalid tool input"),
+    }
+}
+
+fn normalize_skydive_key(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.chars().count() <= 40
+            && !trimmed.chars().any(|c| c.is_control()),
+        "Invalid tool input"
+    );
+    let compact: String = trimmed
+        .to_ascii_lowercase()
+        .split('+')
+        .map(|part| match part.trim() {
+            "command" | "meta" | "super" => "cmd",
+            "control" => "ctrl",
+            "option" => "opt",
+            "return" => "enter",
+            "esc" => "escape",
+            "del" => "delete",
+            "arrowup" | "up_arrow" => "up",
+            "arrowdown" | "down_arrow" => "down",
+            "arrowleft" | "left_arrow" => "left",
+            "arrowright" | "right_arrow" => "right",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    ensure!(
+        matches!(
+            compact.as_str(),
+            "enter"
+                | "escape"
+                | "tab"
+                | "space"
+                | "backspace"
+                | "delete"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+                | "cmd+c"
+                | "cmd+v"
+                | "cmd+x"
+                | "cmd+w"
+                | "cmd+t"
+                | "cmd+l"
+                | "cmd+a"
+                | "cmd+z"
+                | "cmd+shift+z"
+                | "cmd+f"
+                | "cmd+r"
+                | "cmd+s"
+                | "cmd+n"
+                | "cmd+["
+                | "cmd+]"
+        ),
+        "Unsupported or restricted key shortcut"
+    );
+    Ok(compact)
+}
+
+fn validate_safe_app_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= 80
+            && !trimmed.contains("..")
+            && !trimmed.starts_with(['-', '.', '/'])
+            && trimmed
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '+')),
+        "Invalid tool input"
+    );
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "system settings" | "system preferences") {
+        return Ok("System Settings".into());
+    }
+    Ok(crate::navigation::installed_application(trimmed).unwrap_or_else(|| trimmed.to_owned()))
+}
+
+fn parse_skydive_act<'a>(args: &'a Value) -> Result<SkydiveAct<'a>> {
+    let obj = args.as_object().context("Expected an argument object")?;
+    let raw_action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 32 && !s.chars().any(|c| c.is_control()))
+        .context("Invalid tool input")?;
+    let label = match obj.get("label") {
+        Some(v) if !v.is_null() => v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| {
+                s.chars().count() <= 120
+                    && s.len() <= 480
+                    && !s.chars().any(|c| c.is_control())
+            })
+            .context("Invalid tool input")?,
+        _ => "",
+    };
+    let action = match raw_action.to_ascii_lowercase().as_str() {
+        "click" | "left_click" => {
+            let (x, y) = parse_optional_xy(obj, true)?.context("Invalid tool input")?;
+            SkydiveAction::Pointer {
+                kind: "click",
+                x,
+                y,
+            }
+        }
+        "double_click" | "double-click" | "doubleclick" => {
+            let (x, y) = parse_optional_xy(obj, true)?.context("Invalid tool input")?;
+            SkydiveAction::Pointer {
+                kind: "double_click",
+                x,
+                y,
+            }
+        }
+        "right_click" | "right-click" | "rightclick" => {
+            let (x, y) = parse_optional_xy(obj, true)?.context("Invalid tool input")?;
+            SkydiveAction::Pointer {
+                kind: "right_click",
+                x,
+                y,
+            }
+        }
+        "type" => {
+            let text = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.chars().count() <= 400
+                        && s.len() <= 1600
+                        && !s.chars().any(|c| {
+                            c.is_control()
+                                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                        })
+                })
+                .context("Invalid tool input")?;
+            SkydiveAction::Type { text }
+        }
+        "key" => {
+            let raw_key = obj
+                .get("key")
+                .and_then(Value::as_str)
+                .context("Invalid tool input")?;
+            SkydiveAction::Key {
+                chord: normalize_skydive_key(raw_key)?,
+            }
+        }
+        "scroll" => {
+            let xy = parse_optional_xy(obj, false)?;
+            let dir = obj
+                .get("direction")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .context("Invalid tool input")?;
+            let direction = match dir.to_ascii_lowercase().as_str() {
+                "up" => "up",
+                "down" => "down",
+                "left" => "left",
+                "right" => "right",
+                _ => bail!("Invalid tool input"),
+            };
+            let amount = match obj.get("amount") {
+                Some(v) if !v.is_null() => {
+                    let n = match v {
+                        Value::Number(num) => num.as_f64().context("Invalid tool input")?,
+                        Value::String(s) => s
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .context("Invalid tool input")?,
+                        _ => bail!("Invalid tool input"),
+                    };
+                    ensure!(n.is_finite() && (1.0..=10.0).contains(&n), "Invalid tool input");
+                    n.round() as i32
+                }
+                _ => DEFAULT_SCROLL_AMOUNT,
+            };
+            SkydiveAction::Scroll {
+                x: xy.map(|(x, _)| x),
+                y: xy.map(|(_, y)| y),
+                direction,
+                amount,
+            }
+        }
+        "open_app" => {
+            let raw_app = obj
+                .get("app")
+                .and_then(Value::as_str)
+                .context("Invalid tool input")?;
+            SkydiveAction::OpenApp {
+                app: validate_safe_app_name(raw_app)?,
+            }
+        }
+        "close_app" => {
+            let app = match obj.get("app") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    if trimmed.is_empty()
+                        || matches!(
+                            lower.as_str(),
+                            "last"
+                                | "it"
+                                | "this"
+                                | "that"
+                                | "window"
+                                | "the window"
+                                | "this window"
+                                | "that window"
+                                | "last opened"
+                        )
+                    {
+                        None
+                    } else {
+                        Some(validate_safe_app_name(trimmed)?)
+                    }
+                }
+                _ => bail!("Invalid tool input"),
+            };
+            SkydiveAction::CloseApp { app }
+        }
+        _ => bail!("Invalid tool input"),
+    };
+    Ok(SkydiveAct { action, label })
+}
+
+struct InterlockGuard<'a> {
+    lock: &'a Interlock,
+    ticket: u64,
+}
+impl Drop for InterlockGuard<'_> {
+    fn drop(&mut self) {
+        self.lock.finish(self.ticket);
+    }
+}
+
+fn describe_skydive_act(act: &SkydiveAct<'_>, resolved_app: Option<&str>) -> String {
+    if !act.label.is_empty() {
+        return act.label.to_owned();
+    }
+    match &act.action {
+        SkydiveAction::Pointer { kind, .. } => match *kind {
+            "double_click" => "Double-click target".into(),
+            "right_click" => "Right-click target".into(),
+            _ => "Click target".into(),
+        },
+        SkydiveAction::Type { .. } => "Type text".into(),
+        SkydiveAction::Key { chord } => format!("Press {chord}"),
+        SkydiveAction::Scroll {
+            direction, amount, ..
+        } => format!("Scroll {direction} ({amount})"),
+        SkydiveAction::OpenApp { app } => format!("Open {app}"),
+        SkydiveAction::CloseApp { app } => {
+            let name = resolved_app
+                .or(app.as_deref())
+                .unwrap_or("last opened app");
+            format!("Close {name}")
+        }
+    }
+}
+
 pub fn argument<'a>(name: &str, args: &'a Value) -> Result<&'a str> {
     if name == "point_on_screen" {
         return Ok(parse_point_on_screen(args)?.label);
+    }
+    if name == "skydive_act" {
+        return Ok(parse_skydive_act(args)?.primary_text());
     }
     let (_, _, key) = TOOLS
         .iter()
@@ -287,13 +711,29 @@ pub(crate) async fn client_tool_in_call(
             rt.voice_research(input, args["mode"].as_str().unwrap_or("auto"), chat)
                 .await?
         }
-        "run_desktop_task" => match chat {
-            Some(chat) => rt.voice_desktop(input, chat).await?,
-            None => {
-                rt.run(Uuid::new_v4().to_string(), input.into(), Origin::Voice)
-                    .await?
+        "run_desktop_task" => {
+            let out = match chat {
+                Some(chat) => rt.voice_desktop(input, chat).await?,
+                None => {
+                    rt.run(Uuid::new_v4().to_string(), input.into(), Origin::Voice)
+                        .await?
+                }
+            };
+            if out.get("proposed").is_none() && out["closed"].is_null() {
+                if let Some(dest) = out["destination"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty() && !d.contains("://"))
+                {
+                    if let Some(chat) = chat {
+                        chat.lock().unwrap().tag_latest_opened_app(dest);
+                    } else {
+                        rt.remember_opened_app(dest);
+                    }
+                }
             }
-        },
+            out
+        }
         "point_on_screen" => {
             let ann = parse_point_on_screen(&args)?;
             let label = rt.secrets().redactor.display(ann.label);
@@ -311,6 +751,7 @@ pub(crate) async fn client_tool_in_call(
             );
             json!({"shown": true, "label": label})
         }
+        "skydive_act" => execute_skydive_act(rt, &args, chat).await?,
         _ => bail!("Unsupported tool"),
     };
     // A speech model needs a short answer and the outcome. Keep the full
@@ -319,6 +760,232 @@ pub(crate) async fn client_tool_in_call(
         voice_evidence(input, result),
         &rt.secrets().redactor,
     ))
+}
+
+async fn execute_skydive_act(
+    rt: &Runtime,
+    args: &Value,
+    chat: Option<&Mutex<Chat>>,
+) -> Result<Value> {
+    let act = parse_skydive_act(args)?;
+    let redactor = rt.secrets().redactor;
+    ensure!(!redactor.secret(act.label), "Private input blocked");
+    match &act.action {
+        SkydiveAction::Type { text } => ensure!(!redactor.secret(text), "Private input blocked"),
+        SkydiveAction::Key { chord } => ensure!(!redactor.secret(chord), "Private input blocked"),
+        SkydiveAction::OpenApp { app } => {
+            ensure!(!redactor.secret(app), "Private input blocked");
+        }
+        SkydiveAction::CloseApp { app: Some(app) } => {
+            ensure!(!redactor.secret(app), "Private input blocked");
+        }
+        _ => {}
+    }
+
+    let mode = *rt.mode.lock().unwrap();
+    let action_name = act.action_name();
+    match mode {
+        Mode::Background => bail!("Desktop control is paused in Background mode"),
+        Mode::DryRun | Mode::Guide => {
+            let resolved_app = match &act.action {
+                SkydiveAction::CloseApp { app: None } => chat
+                    .and_then(|c| c.lock().unwrap().last_opened_app())
+                    .or_else(|| rt.last_opened_app()),
+                _ => None,
+            };
+            let summary = redactor.display(&describe_skydive_act(&act, resolved_app.as_deref()));
+            if let Some((x, y)) = act.coords() {
+                rt.event(
+                    "overlay_annotate",
+                    json!({
+                        "x": x,
+                        "y": y,
+                        "w": 0.06,
+                        "h": 0.06,
+                        "label": summary,
+                        "style": "circle",
+                        "ttl_ms": SKYDIVE_PREVIEW_TTL_MS,
+                    }),
+                );
+            }
+            return Ok(json!({
+                "ok": true,
+                "preview": true,
+                "action": action_name,
+                "needs_drive": mode == Mode::DryRun,
+                "message": format!("Preview · {summary}. No input sent."),
+            }));
+        }
+        Mode::Drive => bail!("Switch to YOLO mode or approve in Hover for direct clicks"),
+        Mode::Yolo => {}
+    }
+
+    // Validate open_app / close_app targets before claiming the interlock.
+    let resolved_target_app = match &act.action {
+        SkydiveAction::OpenApp { app } => {
+            ensure!(
+                !crate::guard::private_window(&WindowInfo {
+                    app: app.clone(),
+                    ..Default::default()
+                }),
+                "Protected application blocked"
+            );
+            Some(app.clone())
+        }
+        SkydiveAction::CloseApp { app } => {
+            let target = match app {
+                Some(name) => name.clone(),
+                None => chat
+                    .and_then(|c| c.lock().unwrap().last_opened_app())
+                    .or_else(|| rt.last_opened_app())
+                    .context("No recently opened app to close. Specify the app name.")?,
+            };
+            Some(target)
+        }
+        _ => None,
+    };
+
+    let ticket = rt
+        .lock
+        .begin()
+        .context("Finish or stop your current task first")?;
+    let _guard = InterlockGuard {
+        lock: &rt.lock,
+        ticket,
+    };
+
+    let dev = rt.device.clone();
+    let lock = rt.lock.clone();
+    let label_clean = redactor.display(act.label);
+    match act.action {
+        SkydiveAction::Pointer { kind, x, y } => {
+            tokio::task::spawn_blocking(move || {
+                ensure!(lock.live(ticket), "Stopped or paused");
+                dev.skydive_pointer(x, y, kind)
+            })
+            .await??;
+            rt.event(
+                "overlay_annotate",
+                json!({
+                    "x": x,
+                    "y": y,
+                    "w": 0.04,
+                    "h": 0.04,
+                    "label": label_clean,
+                    "style": "circle",
+                    "ttl_ms": SKYDIVE_CLICK_FLASH_TTL_MS,
+                }),
+            );
+            let msg = if label_clean.is_empty() {
+                format!("Sent {kind} at ({x:.2}, {y:.2}).")
+            } else {
+                format!("Sent {kind} on {label_clean}.")
+            };
+            Ok(json!({
+                "ok": true,
+                "action": kind,
+                "x": x,
+                "y": y,
+                "label": label_clean,
+                "message": msg,
+            }))
+        }
+        SkydiveAction::Type { text } => {
+            let owned = text.to_owned();
+            let count = owned.chars().count();
+            tokio::task::spawn_blocking(move || {
+                ensure!(lock.live(ticket), "Stopped or paused");
+                dev.skydive_type(&owned)
+            })
+            .await??;
+            Ok(json!({
+                "ok": true,
+                "action": "type",
+                "chars": count,
+                "message": format!("Typed {count} characters."),
+            }))
+        }
+        SkydiveAction::Key { chord } => {
+            let owned = chord.clone();
+            tokio::task::spawn_blocking(move || {
+                ensure!(lock.live(ticket), "Stopped or paused");
+                dev.skydive_key(&owned)
+            })
+            .await??;
+            Ok(json!({
+                "ok": true,
+                "action": "key",
+                "key": chord,
+                "message": format!("Pressed {chord}."),
+            }))
+        }
+        SkydiveAction::Scroll {
+            x,
+            y,
+            direction,
+            amount,
+        } => {
+            tokio::task::spawn_blocking(move || {
+                ensure!(lock.live(ticket), "Stopped or paused");
+                dev.skydive_scroll(x, y, direction, amount)
+            })
+            .await??;
+            Ok(json!({
+                "ok": true,
+                "action": "scroll",
+                "direction": direction,
+                "amount": amount,
+                "message": format!("Scrolled {direction}."),
+            }))
+        }
+        SkydiveAction::OpenApp { .. } => {
+            let app = resolved_target_app.unwrap();
+            let owned = app.clone();
+            tokio::task::spawn_blocking(move || {
+                ensure!(lock.live(ticket), "Stopped or paused");
+                dev.open_app(&owned)
+            })
+            .await??;
+            if let Some(chat) = chat {
+                chat.lock().unwrap().remember_opened_app(&app);
+            } else {
+                rt.remember_opened_app(&app);
+            }
+            Ok(json!({
+                "ok": true,
+                "action": "open_app",
+                "app": app,
+                "message": format!("Opened {app}."),
+            }))
+        }
+        SkydiveAction::CloseApp { .. } => {
+            let app = resolved_target_app.unwrap();
+            let owned = app.clone();
+            let closed = tokio::task::spawn_blocking(move || {
+                ensure!(lock.live(ticket), "Stopped or paused");
+                dev.close_app(&owned)
+            })
+            .await??;
+            if let Some(chat) = chat {
+                chat.lock().unwrap().clear_opened_app(&app);
+            } else {
+                rt.clear_opened_app(&app);
+            }
+            let message = if closed {
+                format!("Closed {app}.")
+            } else {
+                format!("{app} is not open.")
+            };
+            Ok(json!({
+                "ok": true,
+                "action": "close_app",
+                "app": app,
+                "closed": closed,
+                "verified": true,
+                "message": message,
+            }))
+        }
+    }
 }
 
 fn voice_evidence(input: &str, result: Value) -> Value {
@@ -537,6 +1204,101 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn skydive_act_schema_and_argument_parsing_normalize_and_guard_inputs() {
+        let index = TOOLS
+            .iter()
+            .position(|(name, _, _)| *name == "skydive_act")
+            .expect("skydive_act registered");
+        let fish = fish_tool(index);
+        assert_eq!(fish["parameters"]["additionalProperties"], false);
+        assert_eq!(fish["parameters"]["required"], json!(["action"]));
+        let gem = gemini_function(index);
+        assert_eq!(gem["parameters"]["properties"]["action"]["type"], "STRING");
+        assert_eq!(gem["parameters"]["properties"]["x"]["type"], "NUMBER");
+        assert_eq!(gem["parameters"]["properties"]["y"]["type"], "NUMBER");
+        assert_eq!(gem["parameters"]["properties"]["amount"]["type"], "NUMBER");
+
+        // 0..1 and 0..1000 normalization plus aliases.
+        let click_val = json!({
+            "action": "click",
+            "x": 500,
+            "y": "250",
+            "label": "Save button",
+            "extra": true
+        });
+        let click = parse_skydive_act(&click_val).unwrap();
+        assert_eq!(
+            click.action,
+            SkydiveAction::Pointer {
+                kind: "click",
+                x: 0.5,
+                y: 0.25
+            }
+        );
+        assert_eq!(click.label, "Save button");
+
+        let dbl_val = json!({
+            "action": "double-click",
+            "x": 0.2,
+            "y": 0.8
+        });
+        let dbl = parse_skydive_act(&dbl_val).unwrap();
+        assert_eq!(
+            dbl.action,
+            SkydiveAction::Pointer {
+                kind: "double_click",
+                x: 0.2,
+                y: 0.8
+            }
+        );
+
+        let key_val = json!({"action": "key", "key": "Command+C"});
+        let key = parse_skydive_act(&key_val).unwrap();
+        assert_eq!(
+            key.action,
+            SkydiveAction::Key {
+                chord: "cmd+c".into()
+            }
+        );
+
+        let scroll_val = json!({"action": "scroll", "direction": "down"});
+        let scroll = parse_skydive_act(&scroll_val).unwrap();
+        assert_eq!(
+            scroll.action,
+            SkydiveAction::Scroll {
+                x: None,
+                y: None,
+                direction: "down",
+                amount: 4
+            }
+        );
+
+        let close_last_val = json!({"action": "close_app", "app": "last"});
+        let close_last = parse_skydive_act(&close_last_val).unwrap();
+        assert_eq!(close_last.action, SkydiveAction::CloseApp { app: None });
+
+        for bad in [
+            json!({}),
+            json!({"action": "click", "x": 0.5}),
+            json!({"action": "click", "x": -0.1, "y": 0.5}),
+            json!({"action": "click", "x": 1001, "y": 0.5}),
+            json!({"action": "type", "text": ""}),
+            json!({"action": "type", "text": "a".repeat(401)}),
+            json!({"action": "type", "text": "bad\nline"}),
+            json!({"action": "type", "text": "bidi\u{202e}spoof"}),
+            json!({"action": "key", "key": "cmd+opt+esc"}),
+            json!({"action": "key", "key": "cmd+q"}),
+            json!({"action": "scroll", "direction": "diagonal"}),
+            json!({"action": "scroll", "direction": "up", "amount": 11}),
+            json!({"action": "scroll", "direction": "up", "x": 0.5}),
+            json!({"action": "open_app", "app": "../bad"}),
+            json!({"action": "open_app", "app": "App;rm -rf /"}),
+        ] {
+            assert!(parse_skydive_act(&bad).is_err(), "expected err for {bad}");
         }
     }
 }

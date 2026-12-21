@@ -256,8 +256,32 @@ impl VoiceTranscriptBuffer {
     }
 }
 
+const DUPLEX_STALL_NOTICE: &str =
+    "Duplex seems stuck waiting — speak again or switch to Gemini 4 Live";
+
 fn should_notify_voice_diag(kind: &str, pre_ipc: Option<bool>) -> bool {
     kind == "function_call_dropped" || (kind == "function_call_error" && pre_ipc != Some(false))
+}
+
+fn voice_diag_notice(
+    kind: &str,
+    name: &str,
+    detail: &str,
+    pre_ipc: Option<bool>,
+) -> Option<(String, bool)> {
+    if kind == "duplex_stall_detected" {
+        return Some((DUPLEX_STALL_NOTICE.to_owned(), false));
+    }
+    if should_notify_voice_diag(kind, pre_ipc) {
+        let label_name = if name.is_empty() { "Voice tool" } else { name };
+        let msg = if detail.is_empty() {
+            format!("{label_name} could not run on this call.")
+        } else {
+            format!("{label_name} could not run: {detail}")
+        };
+        return Some((msg, true));
+    }
+    None
 }
 
 struct Desktop {
@@ -1903,7 +1927,8 @@ impl Desktop {
                         | "function_call_dropped"
                         | "function_call_error"
                         | "server_error"
-                        | "event_dropped" => raw_kind.as_str(),
+                        | "event_dropped"
+                        | "duplex_stall_detected" => raw_kind.as_str(),
                         _ => "diag",
                     };
                     let redactor = rt.secrets().redactor;
@@ -1936,18 +1961,10 @@ impl Desktop {
                             "service": rt.preferences().voice,
                         }),
                     );
-                    if should_notify_voice_diag(kind_str, pre_ipc) {
-                        let label_name = if name.is_empty() {
-                            "Voice tool"
-                        } else {
-                            name.as_str()
-                        };
-                        let msg = if detail.is_empty() {
-                            format!("{label_name} could not run on this call.")
-                        } else {
-                            format!("{label_name} could not run: {detail}")
-                        };
-                        rt.event("notice", json!({"message": msg, "error": true}));
+                    if let Some((msg, error)) =
+                        voice_diag_notice(kind_str, &name, &detail, pre_ipc)
+                    {
+                        rt.event("notice", json!({"message": msg, "error": error}));
                     }
                 }
             }
@@ -3142,5 +3159,19 @@ mod profile_tests {
         assert!(!super::should_notify_voice_diag("function_call_error", Some(false)));
         assert!(!super::should_notify_voice_diag("function_call_received", None));
         assert!(!super::should_notify_voice_diag("server_error", None));
+        assert!(!super::should_notify_voice_diag("duplex_stall_detected", None));
+
+        assert_eq!(
+            super::voice_diag_notice("duplex_stall_detected", "", "3 idle fillers", None),
+            Some((super::DUPLEX_STALL_NOTICE.to_owned(), false))
+        );
+        assert_eq!(
+            super::voice_diag_notice("function_call_received", "skydive_act", "", None),
+            None
+        );
+        assert_eq!(
+            super::voice_diag_notice("function_call_dropped", "skydive_act", "late", None),
+            Some(("skydive_act could not run: late".to_owned(), true))
+        );
     }
 }

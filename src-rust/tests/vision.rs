@@ -2,13 +2,17 @@ use anyhow::Result;
 use reflexdesk::{
     engine::{Network, Runtime},
     guard::{Interlock, Redactor},
-    model::{Action, Frame, Permissions, WindowInfo},
-    platform::DesktopDriver,
+    model::{Action, Frame, Mode, Permissions, Rect, WindowInfo},
+    platform::{DesktopDriver, LiveScreenFrame},
     settings::{Keys, Prefs, Speech},
-    tools::{argument, client_tool, gemini_function, OVERLAY_ANNOTATE_TTL_MS, TOOLS},
+    tools::{
+        argument, client_tool, gemini_function, OVERLAY_ANNOTATE_TTL_MS, SKYDIVE_CLICK_FLASH_TTL_MS,
+        SKYDIVE_PREVIEW_TTL_MS, TOOLS,
+    },
+    voice::Voice,
 };
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 struct DummyDriver;
@@ -89,8 +93,9 @@ fn default_desktop_driver_capture_live_screen_is_unsupported() {
 
 #[tokio::test]
 async fn point_on_screen_validates_redacts_and_emits_overlay_annotation() {
-    assert_eq!(TOOLS.len(), 7);
+    assert_eq!(TOOLS.len(), 8);
     assert!(TOOLS.iter().any(|(name, _, _)| *name == "point_on_screen"));
+    assert!(TOOLS.iter().any(|(name, _, _)| *name == "skydive_act"));
 
     let dir = tempfile::tempdir().unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel::<(String, Value)>();
@@ -311,4 +316,330 @@ fn gemini_function_preserves_point_on_screen_parameter_descriptions() {
             "gemini_function stripped description for parameter {key}"
         );
     }
+}
+
+#[derive(Default)]
+struct RecordingSkydiveDriver {
+    log: Mutex<Vec<Value>>,
+    open_apps: Mutex<Vec<String>>,
+}
+
+impl DesktopDriver for RecordingSkydiveDriver {
+    fn permissions(&self) -> Permissions {
+        Permissions {
+            capture: true,
+            accessibility: true,
+            monitor: true,
+            monitor_allowed: true,
+            microphone: true,
+            camera: true,
+        }
+    }
+    fn permissions_page(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn observe(&self, _: bool) -> Result<Frame> {
+        anyhow::bail!("unused")
+    }
+    fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+        Ok(())
+    }
+    fn dispatch(&self, _: &WindowInfo, _: &Action, _: &Interlock, _: u64) -> Result<()> {
+        anyhow::bail!("skydive_act must use atomic skydive_* helpers")
+    }
+    fn active_display_bounds(&self) -> Result<Rect> {
+        Ok(Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1440.0,
+            h: 900.0,
+        })
+    }
+    fn capture_live_screen(&self, _: u32, _: usize) -> Result<LiveScreenFrame> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        Ok(LiveScreenFrame {
+            jpeg: STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9]),
+            shielded: false,
+            reason: String::new(),
+            display_bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1440.0,
+                h: 900.0,
+            },
+        })
+    }
+    fn skydive_pointer(&self, x: f64, y: f64, kind: &str) -> Result<()> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(json!({"op": "pointer", "kind": kind, "x": x, "y": y}));
+        Ok(())
+    }
+    fn skydive_type(&self, text: &str) -> Result<()> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(json!({"op": "type", "text": text}));
+        Ok(())
+    }
+    fn skydive_key(&self, chord: &str) -> Result<()> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(json!({"op": "key", "chord": chord}));
+        Ok(())
+    }
+    fn skydive_scroll(
+        &self,
+        x: Option<f64>,
+        y: Option<f64>,
+        direction: &str,
+        amount: i32,
+    ) -> Result<()> {
+        self.log.lock().unwrap().push(json!({
+            "op": "scroll",
+            "x": x,
+            "y": y,
+            "direction": direction,
+            "amount": amount
+        }));
+        Ok(())
+    }
+    fn open_app(&self, app: &str) -> Result<()> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(json!({"op": "open_app", "app": app}));
+        self.open_apps.lock().unwrap().push(app.to_owned());
+        Ok(())
+    }
+    fn close_app(&self, app: &str) -> Result<bool> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(json!({"op": "close_app", "app": app}));
+        let mut open = self.open_apps.lock().unwrap();
+        if let Some(pos) = open.iter().position(|a| a.eq_ignore_ascii_case(app)) {
+            open.remove(pos);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+#[tokio::test]
+async fn skydive_act_enforces_safety_modes_secrets_click_flash_and_last_opened_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(RecordingSkydiveDriver::default());
+    let (tx, mut rx) = mpsc::unbounded_channel::<(String, Value)>();
+    let mut keys = Keys::default();
+    keys.redactor = Redactor::new(vec!["super-secret-token-999".into()]);
+    let rt = Arc::new(
+        Runtime::new(
+            dir.path().into(),
+            driver.clone(),
+            keys,
+            Prefs {
+                voice: Speech::Gemini4,
+                embedding: false,
+                ..Prefs::default()
+            },
+            Arc::new(Network),
+            Arc::new(move |kind, payload| {
+                let _ = tx.send((kind.to_owned(), payload));
+            }),
+        )
+        .unwrap(),
+    );
+
+    // 1. Background mode refuses safely with zero driver calls and zero overlay events.
+    *rt.mode.lock().unwrap() = Mode::Background;
+    let bg = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "click", "x": 500, "y": 500, "label": "Confirm"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(bg.to_string().contains("Background mode"));
+    assert!(driver.log.lock().unwrap().is_empty());
+    assert!(rx.try_recv().is_err());
+
+    // 2. DryRun & Guide modes emit preview overlay_annotate and send ZERO driver input.
+    for (mode, expected_needs_drive) in [(Mode::DryRun, true), (Mode::Guide, false)] {
+        *rt.mode.lock().unwrap() = mode;
+        let preview = client_tool(
+            &rt,
+            "skydive_act",
+            json!({"action": "click", "x": 500, "y": 250, "label": "Next"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview["ok"], true);
+        assert_eq!(preview["preview"], true);
+        assert_eq!(preview["needs_drive"], expected_needs_drive);
+        assert!(driver.log.lock().unwrap().is_empty());
+        let (kind, ev) = rx.try_recv().unwrap();
+        assert_eq!(kind, "overlay_annotate");
+        assert_eq!(ev["x"], 0.5);
+        assert_eq!(ev["y"], 0.25);
+        assert_eq!(ev["ttl_ms"], SKYDIVE_PREVIEW_TTL_MS);
+        assert_eq!(ev["label"], "Next");
+    }
+
+    // 3. Drive (Safety) mode refuses direct unapproved input.
+    *rt.mode.lock().unwrap() = Mode::Drive;
+    let drive_err = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "click", "x": 0.4, "y": 0.6}),
+    )
+    .await
+    .unwrap_err();
+    assert!(drive_err.to_string().contains("YOLO mode"));
+    assert!(driver.log.lock().unwrap().is_empty());
+
+    // 4. Yolo mode executes atomic gestures, normalizes 0..1000, and flashes overlay_annotate.
+    *rt.mode.lock().unwrap() = Mode::Yolo;
+    let clicked = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "click", "x": 750, "y": 250, "label": "Play button"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clicked["ok"], true);
+    assert_eq!(clicked["action"], "click");
+    assert_eq!(clicked["x"], 0.75);
+    assert_eq!(clicked["y"], 0.25);
+    let (kind, flash) = rx.try_recv().unwrap();
+    assert_eq!(kind, "overlay_annotate");
+    assert_eq!(flash["x"], 0.75);
+    assert_eq!(flash["y"], 0.25);
+    assert_eq!(flash["w"], 0.04);
+    assert_eq!(flash["h"], 0.04);
+    assert_eq!(flash["style"], "circle");
+    assert_eq!(flash["ttl_ms"], SKYDIVE_CLICK_FLASH_TTL_MS);
+    assert_eq!(flash["label"], "Play button");
+
+    let dbl = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "double_click", "x": 0.3, "y": 0.4}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dbl["ok"], true);
+    let (_, dbl_flash) = rx.try_recv().unwrap();
+    assert_eq!(dbl_flash["ttl_ms"], SKYDIVE_CLICK_FLASH_TTL_MS);
+
+    let rclick = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "right_click", "x": "200", "y": "800"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rclick["ok"], true);
+    let (_, rclick_flash) = rx.try_recv().unwrap();
+    assert_eq!(rclick_flash["x"], 0.2);
+    assert_eq!(rclick_flash["y"], 0.8);
+
+    // 5. Type, key, scroll in Yolo mode + secret rejection on type/label + vault app rejection.
+    let typed = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "type", "text": "hello world"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(typed["ok"], true);
+    assert_eq!(typed["chars"], 11);
+
+    let secret_type = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "type", "text": "use super-secret-token-999 now"}),
+    )
+    .await;
+    assert!(secret_type.is_err());
+
+    let secret_label = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "click", "x": 0.5, "y": 0.5, "label": "super-secret-token-999"}),
+    )
+    .await;
+    assert!(secret_label.is_err());
+
+    let keyed = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "key", "key": "Command+L"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(keyed["key"], "cmd+l");
+
+    let scrolled = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "scroll", "x": 500, "y": 500, "direction": "down", "amount": 6}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scrolled["ok"], true);
+
+    let vault_open = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "open_app", "app": "1Password"}),
+    )
+    .await;
+    assert!(vault_open.is_err());
+
+    // 6. open_app tracks last_opened_app so close_app("") and close_app("last") work immediately.
+    let opened = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "open_app", "app": "System Settings"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(opened["app"], "System Settings");
+
+    let closed = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "close_app", "app": "last"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(closed["app"], "System Settings");
+    assert_eq!(closed["closed"], true);
+
+    // After closing, a second close_app("last") has no stale target.
+    let no_more = client_tool(&rt, "skydive_act", json!({"action": "close_app", "app": ""})).await;
+    assert!(no_more.is_err());
+
+    // Verify exact driver dispatch sequence (no leaked secret or blocked calls).
+    let ops = driver.log.lock().unwrap().clone();
+    assert_eq!(ops.len(), 8);
+    assert_eq!(ops[0], json!({"op": "pointer", "kind": "click", "x": 0.75, "y": 0.25}));
+    assert_eq!(ops[1], json!({"op": "pointer", "kind": "double_click", "x": 0.3, "y": 0.4}));
+    assert_eq!(ops[2], json!({"op": "pointer", "kind": "right_click", "x": 0.2, "y": 0.8}));
+    assert_eq!(ops[3], json!({"op": "type", "text": "hello world"}));
+    assert_eq!(ops[4], json!({"op": "key", "chord": "cmd+l"}));
+    assert_eq!(
+        ops[5],
+        json!({"op": "scroll", "x": 0.5, "y": 0.5, "direction": "down", "amount": 6})
+    );
+    assert_eq!(ops[6], json!({"op": "open_app", "app": "System Settings"}));
+    assert_eq!(ops[7], json!({"op": "close_app", "app": "System Settings"}));
+
+    // 7. Voice::trigger_screen_refresh returns false when no screen vision loop is running.
+    let voice = Voice::default();
+    assert!(!voice.trigger_screen_refresh());
 }

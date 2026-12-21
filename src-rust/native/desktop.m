@@ -2431,17 +2431,45 @@ static bool post(CGEventRef e) {
     return true;
 }
 bool rd_mouse(int kind, double x, double y, int count) {
-    CGEventType events[] = {kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGEventLeftMouseDragged};
     if (kind == 3) {
         CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 1, count);
         if (e)
             CGEventSetLocation(e, CGPointMake(x, y));
         return post(e);
     }
-    CGEventRef e = CGEventCreateMouseEvent(NULL, events[kind], CGPointMake(x, y), kCGMouseButtonLeft);
-    if (e)
+    CGEventType type;
+    CGMouseButton button = kCGMouseButtonLeft;
+    switch (kind) {
+        case 0: type = kCGEventLeftMouseDown; break;
+        case 1: type = kCGEventLeftMouseUp; break;
+        case 2: type = kCGEventLeftMouseDragged; break;
+        case 4: type = kCGEventRightMouseDown; button = kCGMouseButtonRight; break;
+        case 5: type = kCGEventRightMouseUp; button = kCGMouseButtonRight; break;
+        case 6: type = kCGEventMouseMoved; break;
+        default: return false;
+    }
+    CGEventRef e = CGEventCreateMouseEvent(NULL, type, CGPointMake(x, y), button);
+    if (e && kind != 6)
         CGEventSetIntegerValueField(e, kCGMouseEventClickState, count);
     return post(e);
+}
+bool rd_scroll(double x, double y, int dy, int dx) {
+    CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 2, dy, dx);
+    if (e)
+        CGEventSetLocation(e, CGPointMake(x, y));
+    return post(e);
+}
+bool rd_cursor_location(double *x, double *y) {
+    if (!x || !y)
+        return false;
+    CGEventRef loc = CGEventCreate(NULL);
+    if (!loc)
+        return false;
+    CGPoint p = CGEventGetLocation(loc);
+    CFRelease(loc);
+    *x = p.x;
+    *y = p.y;
+    return true;
 }
 bool rd_key(int code, bool command, const uint16_t *value, int length) {
     CGEventRef down = CGEventCreateKeyboardEvent(NULL, code, true);
@@ -2462,6 +2490,109 @@ bool rd_key(int code, bool command, const uint16_t *value, int length) {
     post(down);
     post(up);
     return true;
+}
+bool rd_key_flags(int code, uint64_t mask) {
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, code, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(NULL, code, false);
+    if (!down || !up) {
+        if (down)
+            CFRelease(down);
+        if (up)
+            CFRelease(up);
+        return false;
+    }
+    CGEventFlags flags = 0;
+    if (mask & 1ULL) flags |= kCGEventFlagMaskCommand;
+    if (mask & 2ULL) flags |= kCGEventFlagMaskShift;
+    if (mask & 4ULL) flags |= kCGEventFlagMaskAlternate;
+    if (mask & 8ULL) flags |= kCGEventFlagMaskControl;
+    CGEventSetFlags(down, flags);
+    CGEventSetFlags(up, 0);
+    post(down);
+    post(up);
+    return true;
+}
+static bool isSensitiveBundle(NSString *bundle) {
+    if (!bundle.length)
+        return false;
+    NSString *lower = bundle.lowercaseString;
+    return [lower isEqualToString:@"com.apple.securityagent"] ||
+           [lower isEqualToString:@"com.apple.passwords"] ||
+           [lower isEqualToString:@"com.apple.keychainaccess"];
+}
+// Pre-flight guard before direct Skydive pointer/scroll input at Quartz global (x, y).
+// Returns: 0 = safe, 1 = Accessibility missing, 2 = over Hover's own interactive window,
+// 3 = password manager / AXSecureTextField, 4 = Incognito-shielded private browser window.
+int rd_skydive_point_guard(double x, double y) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted())
+            return 1;
+        CGPoint p = CGPointMake(x, y);
+        for (NSDictionary *d in visibleWindows()) {
+            if ([d[(id)kCGWindowAlpha] doubleValue] < 0.05 || !CGRectContainsPoint(windowRect(d), p))
+                continue;
+            if (systemCursor(d) || systemPlane(d, p))
+                continue;
+            pid_t pid = [d[(id)kCGWindowOwnerPID] intValue];
+            if (pid == getpid()) {
+                NSInteger wnum = [d[(id)kCGWindowNumber] integerValue];
+                NSInteger knownOverlay = atomic_load(&overlayWindowNumber);
+                if (knownOverlay > 0 && wnum == knownOverlay)
+                    continue;
+                __block BOOL through = NO;
+                void (^inspect)(void) = ^{
+                    NSWindow *w = [NSApp windowWithWindowNumber:wnum];
+                    through = w && w.ignoresMouseEvents;
+                };
+                if (NSThread.isMainThread)
+                    inspect();
+                else
+                    dispatch_sync(dispatch_get_main_queue(), inspect);
+                if (through)
+                    continue;
+                return 2;
+            }
+            if ([d[(id)kCGWindowLayer] intValue] < 0)
+                continue;
+            NSRunningApplication *owner = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (owner && isSensitiveBundle(owner.bundleIdentifier))
+                return 3;
+            CGRect r = windowRect(d);
+            if (rd_window_private(pid, r.origin.x, r.origin.y, r.size.width, r.size.height))
+                return 4;
+            break;
+        }
+        AXUIElementRef sys = AXUIElementCreateSystemWide();
+        if (sys) {
+            AXUIElementSetMessagingTimeout(sys, 0.05);
+            AXUIElementRef hit = NULL;
+            if (AXUIElementCopyElementAtPosition(sys, (float)x, (float)y, &hit) == kAXErrorSuccess && hit) {
+                bool sec = elementIsSecure(hit);
+                CFRelease(hit);
+                if (sec) {
+                    CFRelease(sys);
+                    return 3;
+                }
+            }
+            CFRelease(sys);
+        }
+        return 0;
+    }
+}
+// Pre-flight guard before direct Skydive typing or keyboard shortcuts.
+// Returns: 0 = safe, 1 = Accessibility missing, 2 = Hover itself is frontmost,
+// 3 = focused AXSecureTextField or password manager.
+int rd_skydive_focus_guard(void) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted())
+            return 1;
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (front && front.processIdentifier == getpid())
+            return 2;
+        if (rd_focused_secure())
+            return 3;
+        return 0;
+    }
 }
 
 static BOOL focusedBrowserMatchesWindow(int pid, uint32_t wid, id focused) {
