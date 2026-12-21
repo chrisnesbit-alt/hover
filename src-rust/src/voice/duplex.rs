@@ -169,14 +169,31 @@ mod tests {
         assert_eq!(config["generation_config"]["thinking_level"], "medium");
         let sys = config["system_instruction"].as_str().unwrap();
         assert!(
-            sys.len() <= 1250,
+            sys.len() <= 2100,
             "duplex system instruction should stay concise (got {} chars)",
             sys.len()
         );
-        assert!(sys.contains("point_on_screen"));
-        assert!(sys.contains("draw"));
-        assert!(sys.contains("run_desktop_task"));
-        assert!(sys.contains("function_result"));
+        for phrase in [
+            "point_on_screen",
+            "draw",
+            "run_desktop_task",
+            "function_result",
+            "named website or browser service",
+            "pass names exactly as heard, even if misspelled",
+            "research_with_firecrawl for unqualified web research",
+            "Opening several links, results, or headlines means the current page unless another site is named",
+            "adjusting the current Studio image, not generating a new one",
+            "Your screen means the display with the Hover widget",
+            "relative dates as spoken unless asked to calculate a date",
+            "verified desktop changes in-call",
+            "Continue through short acknowledgements",
+            "Hover handles explicit requests to change its speaking voice locally. Wait for it to reconnect without calling a tool.",
+        ] {
+            assert!(
+                sys.contains(phrase),
+                "duplex system instruction missing required phrase: {phrase}"
+            );
+        }
         let funcs = config["tools"].as_array().unwrap();
         assert_eq!(funcs.len(), tools::TOOLS.len());
         for (tool, (name, _, _)) in funcs.iter().zip(tools::TOOLS) {

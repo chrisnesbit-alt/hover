@@ -507,7 +507,8 @@ function renderOverlayVisionPill() {
   if (surface !== 'overlay') return
   const pill = $('#overlay-vision-pill')
   if (!pill) return
-  const active = !!(visionState.camera || visionState.screen)
+  const targetMode = !$('.reticle')?.hidden || !$('.label')?.hidden
+  const active = !targetMode && !!(visionState.camera || visionState.screen)
   pill.hidden = !active
   if (!active) return
   const shielded = !!(visionState.screen && visionState.shielded)
@@ -517,6 +518,23 @@ function renderOverlayVisionPill() {
   const glyph = $('#overlay-vision-icon')
   if (glyph) {
     glyph.innerHTML = icon(shielded ? 'shield-check' : visionState.camera ? 'video-camera' : 'monitor-play')
+  }
+}
+function hideOverlayReticle() {
+  if (surface !== 'overlay') return
+  const reticle = $('.reticle')
+  const label = $('.label')
+  if (reticle) reticle.hidden = true
+  if (label) label.hidden = true
+}
+function hideOverlayTakeover() {
+  if (surface !== 'overlay') return
+  clearTimeout(overlayTakeoverTimer)
+  overlayTakeoverTimer = null
+  const toast = $('#overlay-takeover')
+  if (toast) {
+    toast.hidden = true
+    toast.classList.remove('fading')
   }
 }
 function clearOverlayAnnotations() {
@@ -614,6 +632,9 @@ function renderOverlayAnnotations() {
 }
 function addOverlayAnnotation(payload = {}) {
   if (surface !== 'overlay') return
+  hideOverlayReticle()
+  hideOverlayTakeover()
+  renderOverlayVisionPill()
   const x = Number(payload.x)
   const y = Number(payload.y)
   if (!Number.isFinite(x) || !Number.isFinite(y)) return
@@ -653,10 +674,8 @@ function addOverlayAnnotation(payload = {}) {
 function showOverlayTakeover(message = "You're in control") {
   if (surface !== 'overlay') return
   clearOverlayAnnotations()
-  const reticle = $('.reticle')
-  const label = $('.label')
-  if (reticle) reticle.hidden = true
-  if (label) label.hidden = true
+  hideOverlayReticle()
+  renderOverlayVisionPill()
   const toast = $('#overlay-takeover')
   if (!toast) return
   const text = $('#overlay-takeover-text')
@@ -669,6 +688,7 @@ function showOverlayTakeover(message = "You're in control") {
     overlayTakeoverTimer = setTimeout(() => {
       toast.hidden = true
       toast.classList.remove('fading')
+      overlayTakeoverTimer = null
     }, 320)
   }, 2000)
 }
@@ -1589,9 +1609,12 @@ function event(kind, payload) {
   if (kind === 'theme') return applyTheme(payload)
   if (surface === 'overlay') {
     if (kind === 'label' || kind === 'focus_target') {
+      clearOverlayAnnotations()
+      hideOverlayTakeover()
       const isLabel = kind === 'label'
       $('.reticle').hidden = isLabel
       $('.label').hidden = !isLabel
+      renderOverlayVisionPill()
       if (isLabel) {
         $('.label').textContent = plain(payload.message)
         return
@@ -1602,8 +1625,8 @@ function event(kind, payload) {
       addOverlayAnnotation(payload)
     } else if (kind === 'overlay_clear') {
       clearOverlayAnnotations()
-      $('.reticle').hidden = true
-      $('.label').hidden = true
+      if (!payload.keep_takeover) hideOverlayTakeover()
+      hideOverlayReticle()
     } else if (kind === 'vision_state') {
       visionState = {
         camera: payload.camera !== undefined ? !!payload.camera : visionState.camera,
@@ -1616,8 +1639,8 @@ function event(kind, payload) {
       showOverlayTakeover(payload.message || "You're in control")
     } else if (kind === 'halt') {
       clearOverlayAnnotations()
-      $('.reticle').hidden = true
-      $('.label').hidden = true
+      hideOverlayTakeover()
+      hideOverlayReticle()
       if (payload.end_voice !== false) {
         visionState = { camera: false, screen: false, shielded: false, reason: '' }
         renderOverlayVisionPill()

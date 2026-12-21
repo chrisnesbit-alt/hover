@@ -189,6 +189,24 @@ impl OverlayState {
                 .takeover_until
                 .is_some_and(|until| std::time::Instant::now() < until)
     }
+    fn begin_annotation(&mut self) {
+        self.annotated = true;
+        self.annotated_at = Some(std::time::Instant::now());
+        self.takeover_until = None;
+    }
+    fn begin_target(&mut self) {
+        self.annotated = false;
+        self.annotated_at = None;
+        self.takeover_until = None;
+    }
+    fn clear_annotation(&mut self) -> bool {
+        self.annotated = false;
+        self.annotated_at = None;
+        self.keep_visible()
+    }
+    fn should_retire(&self, expected_id: u64, current_id: u64) -> bool {
+        expected_id == current_id && !self.keep_visible()
+    }
 }
 
 #[derive(Default)]
@@ -656,9 +674,21 @@ fn expand_overlay(app: &AppHandle) {
     let _ = w.show();
 }
 fn hide_overlay(app: &AppHandle) {
+    if OVERLAY {
+        send(app, "overlay", "overlay_clear", &json!({}));
+    }
     if let Some(w) = app.get_webview_window("overlay") {
         let _ = w.hide();
         let _ = w.set_size(LogicalSize::new(100., 82.));
+    }
+}
+fn prepare_overlay_for_target(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Desktop>() {
+        state.overlay.lock().unwrap().begin_target();
+    }
+    OVERLAY_ID.fetch_add(1, Ordering::SeqCst);
+    if OVERLAY {
+        send(app, "overlay", "overlay_clear", &json!({}));
     }
 }
 fn apply_vision_state(app: &AppHandle, payload: &Value, notify_widget: bool) {
@@ -707,16 +737,19 @@ fn apply_vision_state(app: &AppHandle, payload: &Value, notify_widget: bool) {
 }
 fn clear_overlay_annotations(app: &AppHandle) {
     let keep = if let Some(state) = app.try_state::<Desktop>() {
-        let mut st = state.overlay.lock().unwrap();
-        st.annotated = false;
-        st.annotated_at = None;
-        st.keep_visible()
+        state.overlay.lock().unwrap().clear_annotation()
     } else {
         false
     };
     if OVERLAY {
-        send(app, "overlay", "overlay_clear", &json!({}));
-        if !keep {
+        if keep {
+            send(
+                app,
+                "overlay",
+                "overlay_clear",
+                &json!({"keep_takeover": true}),
+            );
+        } else {
             OVERLAY_ID.fetch_add(1, Ordering::SeqCst);
             hide_overlay(app);
         }
@@ -957,9 +990,7 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
         }
         "overlay_annotate" if OVERLAY => {
             if let Some(state) = app.try_state::<Desktop>() {
-                let mut st = state.overlay.lock().unwrap();
-                st.annotated = true;
-                st.annotated_at = Some(std::time::Instant::now());
+                state.overlay.lock().unwrap().begin_annotation();
             }
             expand_overlay(app);
             send(app, "overlay", "overlay_annotate", &payload);
@@ -973,10 +1004,7 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                 tokio::time::sleep(Duration::from_millis(ttl_ms + 450)).await;
                 if OVERLAY_ID.load(Ordering::SeqCst) == id {
                     let keep = if let Some(d) = app.try_state::<Desktop>() {
-                        let mut st = d.overlay.lock().unwrap();
-                        st.annotated = false;
-                        st.annotated_at = None;
-                        st.keep_visible()
+                        d.overlay.lock().unwrap().clear_annotation()
                     } else {
                         false
                     };
@@ -1092,10 +1120,11 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
         }
         "label" if OVERLAY => {
             if let Some(w) = app.get_webview_window("overlay") {
+                prepare_overlay_for_target(app);
                 let _ = w.set_size(LogicalSize::new(380., 74.));
                 let _ = w.center();
-                let _ = w.show();
                 send(app, "overlay", kind, &payload);
+                let _ = w.show();
                 retire_overlay(app, 3500);
             }
         }
@@ -1109,6 +1138,7 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                     if matches!(phase, "target" | "review" | "preview") {
                         let _ = uncover(app, rect);
                     }
+                    prepare_overlay_for_target(app);
                     if position(app, &w, rect, false).is_ok() {
                         send(app, "overlay", "focus_target", &payload);
                         let _ = w.show();
@@ -1120,6 +1150,8 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                                 _ => 850,
                             },
                         );
+                    } else {
+                        hide_overlay(app);
                     }
                 }
             }
@@ -1168,13 +1200,12 @@ fn retire_overlay(app: &AppHandle, ms: u64) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(ms)).await;
-        if OVERLAY_ID.load(Ordering::SeqCst) == id {
-            let keep = app
-                .try_state::<Desktop>()
-                .is_some_and(|d| d.overlay.lock().unwrap().keep_visible());
-            if !keep {
-                hide_overlay(&app);
-            }
+        let current_id = OVERLAY_ID.load(Ordering::SeqCst);
+        let should_hide = app.try_state::<Desktop>().map_or(current_id == id, |d| {
+            d.overlay.lock().unwrap().should_retire(id, current_id)
+        });
+        if should_hide {
+            hide_overlay(&app);
         }
     });
 }
@@ -2985,6 +3016,46 @@ mod profile_tests {
         assert!(st.keep_visible());
         st.takeover_until = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         assert!(!st.keep_visible());
+    }
+
+    #[test]
+    fn target_reticle_clears_annotation_state_and_allows_clean_retire() {
+        let mut st = super::OverlayState::default();
+        st.camera = true;
+        st.screen = true;
+
+        // Skydive annotation activates full-screen overlay state.
+        st.begin_annotation();
+        assert!(st.annotated);
+        assert!(st.annotated_at.is_some());
+        assert!(st.keep_visible());
+        let annotation_id = 10;
+        assert!(!st.should_retire(annotation_id, annotation_id));
+
+        // Even if a takeover toast was active, switching to a click-target reticle
+        // clears annotated + takeover state and invalidates earlier TTL timers.
+        st.takeover_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        st.begin_target();
+        assert!(!st.annotated);
+        assert!(st.annotated_at.is_none());
+        assert!(st.takeover_until.is_none());
+        assert!(!st.keep_visible());
+
+        // Stale annotation timer cannot retire a newer reticle generation, while
+        // the reticle's own retire_overlay generation retires cleanly.
+        let reticle_id = annotation_id + 2;
+        assert!(!st.should_retire(annotation_id, reticle_id));
+        assert!(st.should_retire(reticle_id, reticle_id));
+
+        // Subsequent Skydive annotation sets annotated state again cleanly.
+        st.begin_annotation();
+        assert!(st.annotated);
+        assert!(st.keep_visible());
+        assert!(!st.should_retire(reticle_id, reticle_id + 1));
+        assert!(!st.clear_annotation());
+        assert!(!st.annotated);
+        assert!(st.annotated_at.is_none());
+        assert!(st.should_retire(reticle_id + 1, reticle_id + 1));
     }
 
     #[test]
