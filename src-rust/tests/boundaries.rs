@@ -485,8 +485,8 @@ fn explicit_ui_gestures_do_not_require_a_separate_cloud_router() {
 }
 #[test]
 fn fish_privacy_is_required_for_a_session() {
-    use reflexdesk::fish::valid_config;
-    let settings = json!({"private":true,"live":true,"duplex":true,"recording":false,"clients":true,"tools":6});
+    use reflexdesk::fish::{valid_config, TOOLS};
+    let settings = json!({"private":true,"live":true,"duplex":true,"recording":false,"clients":true,"tools":TOOLS.len()});
     assert!(valid_config(&settings));
     for k in ["private", "live", "duplex", "recording", "tools", "clients"] {
         let mut v = settings.clone();

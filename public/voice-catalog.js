@@ -1,5 +1,5 @@
 import { previews } from './voice-preview.js'
-import { $, icon, safe, select, option, button } from './layout.js'
+import { $, icon, safe, select, option, button, sw } from './layout.js'
 export const compactVoices =
   'Aoede Kore Puck Charon Fenrir Zephyr Leda Orus Autonoe Callirrhoe Despina Erinome Gacrux Iapetus Laomedeia Achernar Algenib Algieba Alnilam Enceladus Pulcherrima Rasalgethi Sadachbia Sadaltager Schedar Sulafat Umbriel Vindemiatrix Zubenelgenubi Achird'.split(
     ' ',
@@ -25,6 +25,9 @@ export const geminiSettings = () => `<div id="gemini-audio" hidden>
     <label>Language and region${select('gemini_locale', { '': 'Model default', ...languageOptions(locales) }, 'Language and region')}</label>
   </div>
   <label id="duplex-preset" hidden>Duplex voice${select('duplex_voice', names(['Fola', ...compactVoices]), 'Duplex voice')}</label>
+  <div id="proactive-video-row" hidden>
+    ${sw('proactive_video', 'Proactive video', 'Let Gemini watch your live camera or screen and speak up automatically when something changes.')}
+  </div>
   <div class="voice-guidance">
     <p class="hint" id="gemini-mode"></p>
     <button class="soft" type="button" data-action="browse-voices">${icon('waveform')} Browse voices</button>
@@ -182,6 +185,8 @@ export function catalog({ send, current, changed }) {
       const duplex = service === 'duplex'
       $('#regular-voices').hidden = duplex
       $('#duplex-preset').hidden = !duplex
+      const proactiveRow = $('#proactive-video-row')
+      if (proactiveRow) proactiveRow.hidden = !['gemini', 'gemini4'].includes(service)
       $('[data-action="browse-voices"]').hidden = duplex || !current()?.keys.google
       $('.voice-key').hidden = !!current()?.keys.google
       if ($('#local_only').checked || !current()?.keys.google) {

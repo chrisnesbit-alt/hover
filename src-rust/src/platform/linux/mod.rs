@@ -892,6 +892,7 @@ impl DesktopDriver for Native {
             monitor: usable && LISTENER.running(),
             monitor_allowed: usable,
             microphone: false,
+            camera: false,
         }
     }
     fn require_control(&self) -> Result<()> {

@@ -266,6 +266,8 @@ pub struct Prefs {
     pub local_only: bool,
     pub screen: bool,
     pub incognito_shield: bool,
+    #[serde(default)]
+    pub proactive_video: bool,
     pub client_yolo: bool,
     pub pixels: bool,
     pub thumbnails: bool,
@@ -310,6 +312,7 @@ impl Default for Prefs {
             local_only: false,
             screen: false,
             incognito_shield: true,
+            proactive_video: false,
             client_yolo: false,
             pixels: false,
             thumbnails: false,
@@ -405,7 +408,8 @@ impl Prefs {
                     && !self.reflex
                     && self.voice == Speech::Text
                     && !self.embedding
-                    && !self.workspace,
+                    && !self.workspace
+                    && !self.proactive_video,
                 "Device only requires Local, Text only, local search and model targeting"
             );
             ensure!(
@@ -1158,6 +1162,7 @@ mod tests {
         assert_eq!(p.vessel, Vessel::Claude);
         assert!(!p.claude_use_token && p.claude_profile.is_empty());
         assert!(p.screen && !p.reflex && p.onboarded);
+        assert!(!p.proactive_video);
         assert_eq!(p.voice, Speech::Gemini);
         assert_eq!(p.local_protocol, Protocol::Chat);
     }
@@ -1175,6 +1180,7 @@ mod tests {
             "embedding",
             "reflex",
             "workspace",
+            "proactive_video",
             "vessel",
             "voice",
             "local_model",

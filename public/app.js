@@ -13,6 +13,7 @@ import {
   consoleView,
   voices,
   googleVoice,
+  visionVoice,
   providers,
   executionChoice,
   modeName,
@@ -23,6 +24,7 @@ import {
   clockNames,
 } from './layout.js'
 import { Conversation } from './audio.js'
+import { VisionSession } from './vision.js'
 import { voiceLine, reviseSpeech, finishSpeech } from './voice-receipts.js'
 import { consoleUI } from './console.js'
 import { renderMarkdown } from './markdown.js'
@@ -48,8 +50,13 @@ let noticeTimer,
   state,
   waylandSelects,
   voice,
+  vision,
   voiceUI,
   muted = false,
+  visionState = { camera: false, screen: false, shielded: false, reason: '' },
+  overlayAnnotations = [],
+  overlayTakeoverTimer = null,
+  overlayNextId = 1,
   voiceText = '',
   connected = false,
   voiceSession = '',
@@ -112,7 +119,7 @@ function fitPill() {
       return sum + (w ? w + 3 : 0)
     }, 0)
     const waveWidth = $('.wave').offsetWidth
-    const width = Math.max(100, Math.min(332, Math.ceil((label + buttons + (waveWidth ? waveWidth + 7 : 0) + 26) / 2) * 2))
+    const width = Math.max(100, Math.min(392, Math.ceil((label + buttons + (waveWidth ? waveWidth + 7 : 0) + 26) / 2) * 2))
     if (width === lastPillWidth) return
     lastPillWidth = width
     send('resize_widget', { view: 'compact', width }).catch(() => {
@@ -311,8 +318,264 @@ async function refreshChats() {
   if (version === feedVersion) showChats(index)
 }
 async function changeChat(action, id) {
-  if (action === 'new_chat' && floating && voice.open) await voice.end()
+  if (action === 'new_chat' && floating && voice.open) {
+    await vision?.stop()
+    await voice.end()
+  }
   await send(action, id === undefined ? {} : { id })
+}
+function visionSummaryLabel(v = {}) {
+  if (v.shielded && v.camera) return 'Camera · Screen shielded'
+  if (v.shielded && v.screen) return 'Shielded'
+  if (v.camera && v.screen) return 'Camera + Screen'
+  if (v.camera) return 'Live Camera'
+  if (v.screen) return 'Live Screen'
+  return ''
+}
+function renderWidgetVisionPreview(preview = {}) {
+  if (!floating) return
+  const pip = $('#vision-pip')
+  if (!pip) return
+  const active = !!(preview.camera || preview.screen)
+  pip.hidden = !active
+  $('.instrument')?.classList.toggle('has-vision', active)
+  pip.classList.toggle('dual', !!(preview.camera && preview.screen && !preview.shielded))
+  pip.classList.toggle('shielded', !!(preview.screen && preview.shielded))
+  const video = $('#vision-cam-video')
+  if (video) {
+    if (preview.camera && preview.stream) {
+      if (video.srcObject !== preview.stream) video.srcObject = preview.stream
+      video.hidden = false
+      video.play?.().catch?.(() => {})
+    } else {
+      if (video.srcObject) video.srcObject = null
+      video.hidden = true
+    }
+  }
+  const img = $('#vision-screen-img')
+  if (img) {
+    if (preview.screen && !preview.shielded && preview.screenDataUrl) {
+      img.src = preview.screenDataUrl
+      img.hidden = false
+    } else {
+      img.removeAttribute('src')
+      img.hidden = true
+    }
+  }
+  const shieldLayer = $('#vision-shield-layer')
+  if (shieldLayer) {
+    shieldLayer.hidden = !(preview.screen && preview.shielded && !preview.camera)
+    const reasonEl = $('#vision-shield-reason')
+    if (reasonEl) reasonEl.textContent = plain(preview.reason || 'Private window hidden')
+  }
+  const shieldChip = $('#vision-shield-chip')
+  if (shieldChip) {
+    shieldChip.hidden = !(preview.screen && preview.shielded && preview.camera)
+    shieldChip.title = plain(preview.reason || 'Private window hidden')
+  }
+  const label = $('#vision-pip-label')
+  if (label) label.textContent = visionSummaryLabel(preview) || 'Live Vision'
+}
+function renderConsoleVisionPill() {
+  if (!main) return
+  const pill = $('#console-vision-pill')
+  if (!pill) return
+  const active = connected && !!(visionState.camera || visionState.screen)
+  pill.hidden = !active
+  if (!active) return
+  const shielded = !!(visionState.screen && visionState.shielded)
+  pill.classList.toggle('shielded', shielded)
+  const label = $('#console-vision-label')
+  if (label) label.textContent = visionSummaryLabel(visionState) || 'Live Vision'
+  pill.title = shielded && visionState.reason ? plain(visionState.reason) : visionSummaryLabel(visionState)
+  const glyph = pill.querySelector('.console-vision-icon')
+  if (glyph) {
+    glyph.innerHTML = icon(shielded ? 'shield-check' : visionState.camera ? 'video-camera' : 'monitor-play')
+  }
+}
+function renderOverlayVisionPill() {
+  if (surface !== 'overlay') return
+  const pill = $('#overlay-vision-pill')
+  if (!pill) return
+  const active = !!(visionState.camera || visionState.screen)
+  pill.hidden = !active
+  if (!active) return
+  const shielded = !!(visionState.screen && visionState.shielded)
+  pill.classList.toggle('shielded', shielded)
+  const text = $('#overlay-vision-text')
+  if (text) text.textContent = visionSummaryLabel(visionState) || 'Live Vision'
+  const glyph = $('#overlay-vision-icon')
+  if (glyph) {
+    glyph.innerHTML = icon(shielded ? 'shield-check' : visionState.camera ? 'video-camera' : 'monitor-play')
+  }
+}
+function clearOverlayAnnotations() {
+  if (surface !== 'overlay') return
+  for (const item of overlayAnnotations) {
+    clearTimeout(item.fadeTimer)
+    clearTimeout(item.removeTimer)
+  }
+  overlayAnnotations = []
+  const svg = $('#skydive-svg')
+  const labels = $('#skydive-labels')
+  if (svg) svg.replaceChildren()
+  if (labels) labels.replaceChildren()
+}
+function renderOverlayAnnotations() {
+  if (surface !== 'overlay') return
+  const svg = $('#skydive-svg')
+  const labels = $('#skydive-labels')
+  if (!svg || !labels) return
+  const vw = Math.max(1, window.innerWidth || 1280)
+  const vh = Math.max(1, window.innerHeight || 720)
+  svg.setAttribute('viewBox', `0 0 ${vw} ${vh}`)
+  svg.setAttribute('width', String(vw))
+  svg.setAttribute('height', String(vh))
+  const svgParts = [
+    '<defs><filter id="skydive-glow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="2" stdDeviation="4" flood-opacity="0.35"/></filter></defs>',
+  ]
+  const labelParts = []
+  for (const ann of overlayAnnotations) {
+    const cx = Math.max(24, Math.min(vw - 24, ann.x * vw))
+    const cy = Math.max(24, Math.min(vh - 24, ann.y * vh))
+    const bw = ann.w > 0 ? Math.max(36, Math.min(vw - 24, ann.w * vw)) : 0
+    const bh = ann.h > 0 ? Math.max(28, Math.min(vh - 24, ann.h * vh)) : 0
+    const cls = ann.fading ? 'skydive-item fading' : 'skydive-item'
+    let labelX = cx
+    let labelY = cy - 42
+    if (ann.style === 'box') {
+      const rw = bw || 150
+      const rh = bh || 72
+      const rx = Math.max(12, Math.min(vw - rw - 12, cx - rw / 2))
+      const ry = Math.max(12, Math.min(vh - rh - 12, cy - rh / 2))
+      svgParts.push(
+        `<g class="${cls} skydive-box" filter="url(#skydive-glow)">` +
+          `<rect class="skydive-box-fill" x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="12" ry="12"/>` +
+          `<rect class="skydive-box-stroke" x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="12" ry="12"/>` +
+          `</g>`,
+      )
+      labelX = rx + rw / 2
+      labelY = ry > 52 ? ry - 14 : ry + rh + 28
+    } else if (ann.style === 'arrow') {
+      const fromRight = cx > vw * 0.65
+      const fromBottom = cy > vh * 0.68
+      const sx = cx + (fromRight ? -78 : 78)
+      const sy = cy + (fromBottom ? -62 : 62)
+      const angle = Math.atan2(cy - sy, cx - sx)
+      const headLen = 15
+      const ax1 = cx - headLen * Math.cos(angle - 0.45)
+      const ay1 = cy - headLen * Math.sin(angle - 0.45)
+      const ax2 = cx - headLen * Math.cos(angle + 0.45)
+      const ay2 = cy - headLen * Math.sin(angle + 0.45)
+      const ctrlX = (sx + cx) / 2 + (fromRight ? -10 : 10)
+      const ctrlY = (sy + cy) / 2 - 14
+      svgParts.push(
+        `<g class="${cls} skydive-arrow" filter="url(#skydive-glow)">` +
+          `<circle class="skydive-dot-pulse" cx="${cx}" cy="${cy}" r="14"/>` +
+          `<circle class="skydive-dot-core" cx="${cx}" cy="${cy}" r="4.5"/>` +
+          `<path class="skydive-arrow-shaft" d="M ${sx} ${sy} Q ${ctrlX} ${ctrlY} ${cx} ${cy}"/>` +
+          `<path class="skydive-arrow-head" d="M ${ax1} ${ay1} L ${cx} ${cy} L ${ax2} ${ay2}"/>` +
+          `</g>`,
+      )
+      labelX = sx
+      labelY = fromBottom ? sy - 16 : sy + 20
+    } else {
+      const r = bw || bh ? Math.max(22, Math.min(180, Math.max(bw, bh) / 2)) : 34
+      svgParts.push(
+        `<g class="${cls} skydive-circle" filter="url(#skydive-glow)">` +
+          `<circle class="skydive-ring-halo" cx="${cx}" cy="${cy}" r="${r + 8}"/>` +
+          `<circle class="skydive-ring-main" cx="${cx}" cy="${cy}" r="${r}"/>` +
+          `<circle class="skydive-dot-core" cx="${cx}" cy="${cy}" r="3.5"/>` +
+          `</g>`,
+      )
+      labelX = cx
+      labelY = cy - r > 52 ? cy - r - 16 : cy + r + 26
+    }
+    if (ann.label) {
+      const clampedX = Math.max(96, Math.min(vw - 96, labelX))
+      const clampedY = Math.max(36, Math.min(vh - 36, labelY))
+      labelParts.push(
+        `<div class="skydive-pill${ann.fading ? ' fading' : ''}" style="left:${Math.round(clampedX)}px;top:${Math.round(clampedY)}px">${safe(plain(ann.label))}</div>`,
+      )
+    }
+  }
+  svg.innerHTML = svgParts.join('')
+  labels.innerHTML = labelParts.join('')
+}
+function addOverlayAnnotation(payload = {}) {
+  if (surface !== 'overlay') return
+  const x = Number(payload.x)
+  const y = Number(payload.y)
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return
+  const norm = (v, dim) => (v > 1 ? Math.max(0, Math.min(1, v / Math.max(1, dim))) : Math.max(0, Math.min(1, v)))
+  const vw = window.innerWidth || 1280
+  const vh = window.innerHeight || 720
+  const ttl = Math.max(800, Math.min(15000, Number(payload.ttl_ms) || 4500))
+  const style = ['circle', 'box', 'arrow'].includes(payload.style) ? payload.style : 'circle'
+  const item = {
+    id: overlayNextId++,
+    x: norm(x, vw),
+    y: norm(y, vh),
+    w: Number(payload.w) > 0 ? norm(Number(payload.w), vw) : 0,
+    h: Number(payload.h) > 0 ? norm(Number(payload.h), vh) : 0,
+    label: typeof payload.label === 'string' ? payload.label.slice(0, 120) : '',
+    style,
+    fading: false,
+    fadeTimer: null,
+    removeTimer: null,
+  }
+  while (overlayAnnotations.length >= 6) {
+    const oldest = overlayAnnotations.shift()
+    clearTimeout(oldest.fadeTimer)
+    clearTimeout(oldest.removeTimer)
+  }
+  item.fadeTimer = setTimeout(() => {
+    item.fading = true
+    renderOverlayAnnotations()
+  }, Math.max(300, ttl - 380))
+  item.removeTimer = setTimeout(() => {
+    overlayAnnotations = overlayAnnotations.filter((entry) => entry.id !== item.id)
+    renderOverlayAnnotations()
+  }, ttl)
+  overlayAnnotations.push(item)
+  renderOverlayAnnotations()
+}
+function showOverlayTakeover(message = "You're in control") {
+  if (surface !== 'overlay') return
+  clearOverlayAnnotations()
+  const reticle = $('.reticle')
+  const label = $('.label')
+  if (reticle) reticle.hidden = true
+  if (label) label.hidden = true
+  const toast = $('#overlay-takeover')
+  if (!toast) return
+  const text = $('#overlay-takeover-text')
+  if (text) text.textContent = plain(message || "You're in control")
+  toast.classList.remove('fading')
+  toast.hidden = false
+  clearTimeout(overlayTakeoverTimer)
+  overlayTakeoverTimer = setTimeout(() => {
+    toast.classList.add('fading')
+    overlayTakeoverTimer = setTimeout(() => {
+      toast.hidden = true
+      toast.classList.remove('fading')
+    }, 320)
+  }, 2000)
+}
+async function toggleVision(source) {
+  if (floating) {
+    if (!voice?.open || !voice?.ready) throw Error('Start a voice session first.')
+    if (!visionVoice(state?.prefs?.voice)) throw Error('Live vision requires Gemini Live or Gemini Live Duplex.')
+    vision.attach(voice.id)
+    if (source === 'camera') await vision.setCamera(!vision.camera)
+    else if (source === 'screen') await vision.setScreen(!vision.screen)
+    else if (source === 'stop') await vision.stop()
+    renderStatus()
+    return
+  }
+  if (!connected) throw Error('Start a voice session first.')
+  if (!visionVoice(state?.prefs?.voice)) throw Error('Live vision requires Gemini Live or Gemini Live Duplex.')
+  await send('vision_toggle', { source })
 }
 let feedFrame = 0,
   lastMicIcon = ''
@@ -761,6 +1024,7 @@ function renderStatus() {
       : 'Screen off'
     $('.voice-screen-link span').textContent = $('#model-state').textContent
     for (const link of all('.screen-link')) link.classList.toggle('sharing', !!state.prefs.screen)
+    renderConsoleVisionPill()
   }
   voiceUI?.update()
   waylandSelects?.sync()
@@ -917,14 +1181,17 @@ async function toggleVoice() {
     await send('voice_toggle')
     return
   }
-  if (voice.open) await voice.end()
-  else {
+  if (voice.open) {
+    await vision?.stop()
+    await voice.end()
+  } else {
     await dismissIntro()
     compactResult = ''
     compactError = false
     permissionIssue = ''
     if (widgetView !== 'expanded') setWidgetView('compact')
     await voice.start(p, navigator.platform.includes('Mac'))
+    if (voice.open && voice.id) vision?.attach(voice.id)
   }
 }
 function started({ req_id: id, goal, desktop, widget }) {
@@ -1190,6 +1457,30 @@ function event(kind, payload) {
       }
       $('.reticle span').textContent = String(payload.step || 1).padStart(2, '0')
       $('.reticle').dataset.phase = payload.phase
+    } else if (kind === 'overlay_annotate') {
+      addOverlayAnnotation(payload)
+    } else if (kind === 'overlay_clear') {
+      clearOverlayAnnotations()
+      $('.reticle').hidden = true
+      $('.label').hidden = true
+    } else if (kind === 'vision_state') {
+      visionState = {
+        camera: payload.camera !== undefined ? !!payload.camera : visionState.camera,
+        screen: payload.screen !== undefined ? !!payload.screen : visionState.screen,
+        shielded: !!payload.shielded,
+        reason: payload.reason || '',
+      }
+      renderOverlayVisionPill()
+    } else if (kind === 'overlay_takeover') {
+      showOverlayTakeover(payload.message || "You're in control")
+    } else if (kind === 'halt') {
+      clearOverlayAnnotations()
+      $('.reticle').hidden = true
+      $('.label').hidden = true
+      if (payload.end_voice !== false) {
+        visionState = { camera: false, screen: false, shielded: false, reason: '' }
+        renderOverlayVisionPill()
+      }
     }
     return
   }
@@ -1289,10 +1580,12 @@ function event(kind, payload) {
       ui?.halt()
       ui?.config.stopPreview()
       if (payload.end_voice !== false) {
+        if (vision) void vision.stop()
         if (voice) voice.end()
         connected = false
         voiceSession = ''
         voiceText = ''
+        visionState = { camera: false, screen: false, shielded: false, reason: '' }
       }
       statusStep = ''
       if (state) {
@@ -1342,6 +1635,24 @@ function event(kind, payload) {
     case 'voice_mute':
       if (floating) protect(null, () => voice.toggleMute())
       break
+    case 'vision_toggle':
+      if (floating) protect(null, () => toggleVision(payload.source || 'camera'))
+      break
+    case 'vision_frame':
+      if (floating) vision?.receiveScreenFrame(payload)
+      break
+    case 'vision_state':
+      visionState = {
+        camera: payload.camera !== undefined ? !!payload.camera : visionState.camera,
+        screen: payload.screen !== undefined ? !!payload.screen : visionState.screen,
+        shielded: !!payload.shielded,
+        reason: payload.reason || '',
+      }
+      if (floating && vision && payload.screen === false && vision.screen) {
+        void vision.setScreen(false)
+      }
+      renderStatus()
+      break
     case 'voice_toggle':
       if (floating) {
         const reqId = payload.reqId
@@ -1373,6 +1684,7 @@ function event(kind, payload) {
         muted = false
         inputLevel = outputLevel = 0
         voiceBands = {}
+        visionState = { camera: false, screen: false, shielded: false, reason: '' }
       }
       renderStatus()
       break
@@ -1450,9 +1762,25 @@ async function init() {
       }
       if (msg && (msg !== voiceText || !voice.open)) {
         voiceText = msg
+        if (!voice.open) void vision?.stop()
         if (!voice.open && !['Voice off', 'Call ended'].includes(msg)) notify(msg, true)
         renderStatus()
       }
+    })
+  if (floating)
+    vision = new VisionSession({
+      send,
+      emitFrame: (b64) => voice?.sendVideoFrame(b64),
+      onStatus: (next) => {
+        visionState = {
+          camera: !!next.camera,
+          screen: !!next.screen,
+          shielded: !!next.shielded,
+          reason: next.reason || '',
+        }
+        renderStatus()
+      },
+      onPreview: renderWidgetVisionPreview,
     })
   if (floating) {
     widgetGesture($('.instrument'), send, notify)
@@ -1466,7 +1794,10 @@ async function init() {
         state.widget_width = width
       })
     }
-    window.addEventListener('pagehide', () => voice.end())
+    window.addEventListener('pagehide', () => {
+      void vision?.stop()
+      void voice.end()
+    })
     // WebKit may lay out the drawer one frame after the native resize.
     new ResizeObserver(scrollToReply).observe($('#widget-feed'))
   }
@@ -1479,7 +1810,10 @@ async function init() {
     },
     { target: surface },
   )
-  if (surface === 'overlay') return
+  if (surface === 'overlay') {
+    window.addEventListener('resize', renderOverlayAnnotations)
+    return
+  }
   if (surface === 'confirm') {
     document.onclick = (e) => {
       if (!e.isTrusted) return
@@ -1502,6 +1836,7 @@ async function init() {
     config: ui?.config,
     notify,
     readSpectra: () => floating ? voice.visualSpectra() : performance.now() - meterAt < 400 ? voiceBands : {},
+    readVision: () => (floating && vision ? vision.status() : visionState),
     read: () => {
       const { input, output } = floating
         ? voice.visualLevels()
@@ -1687,12 +2022,16 @@ async function init() {
     if (action === 'widget') protect(null, () => send('show', { surface: 'widget' }))
     if (action === 'hide')
       protect(null, async () => {
+        if (vision) await vision.stop()
         if (voice?.open) await voice.end()
         await send('hide')
       })
     if (action === 'minimize-voice' && main) protect(null, () => send('voice_minimize'))
     if (action === 'mic') protect(null, toggleVoice)
     if (action === 'mute') protect(null, () => (floating ? voice.toggleMute() : send('voice_mute')))
+    if (action === 'vision-camera') protect(b, () => toggleVision('camera'))
+    if (action === 'vision-screen') protect(b, () => toggleVision('screen'))
+    if (action === 'vision-stop') protect(b, () => toggleVision('stop'))
     if (action === 'choose-voice')
       protect(null, () => {
         if (main && state.prefs.voice === 'fish_realtime' && $('#session').dataset.view !== 'voice') {

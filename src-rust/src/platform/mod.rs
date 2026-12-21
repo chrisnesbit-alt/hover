@@ -7,7 +7,7 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::region;
+pub(crate) use macos::{physical_input_counts, region};
 #[cfg(target_os = "macos")]
 pub use macos::Native;
 #[cfg(windows)]
@@ -28,6 +28,10 @@ pub(crate) mod unsupported;
 pub(crate) use unsupported::open_browser;
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub use unsupported::Native;
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn physical_input_counts() -> (u64, u64) {
+    (0, 0)
+}
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn region() -> String {
     String::new()
@@ -301,6 +305,16 @@ pub struct Display {
     pub windows: Vec<WindowInfo>,
 }
 
+/// A single privacy-checked display frame for live 1 FPS vision streaming.
+/// When `shielded` is true, `jpeg` is always empty and zero pixels were captured.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct LiveScreenFrame {
+    pub jpeg: String,
+    pub shielded: bool,
+    pub reason: String,
+    pub display_bounds: Rect,
+}
+
 /// Two observations of one window. Titles and bounds change while a page
 /// loads or a window animates, so identity is the handle and its process.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -380,6 +394,9 @@ pub trait DesktopDriver: Send + Sync + 'static {
     }
     fn permissions_page(&self, kind: &str) -> Result<()>;
     fn observe(&self, pixels: bool) -> Result<Frame>;
+    fn capture_live_screen(&self, _max_edge: u32, _max_bytes: usize) -> Result<LiveScreenFrame> {
+        anyhow::bail!("Live screen capture is unavailable on this platform")
+    }
     fn displays(&self, _list_windows: bool) -> Result<Vec<Display>> {
         anyhow::bail!("Display targeting is available on macOS")
     }

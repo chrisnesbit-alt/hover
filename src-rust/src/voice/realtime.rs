@@ -1068,7 +1068,7 @@ mod tests {
         assert_eq!(session["fish"]["thinking"], true);
         assert_eq!(session["fish"]["no_backchannel"], false);
         let tools = session["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), TOOLS.len() + 3);
         assert!(tools.iter().any(|t| t["name"] == "look_up_saved_fact"));
         for t in tools {
             assert_eq!(t["type"], "function");

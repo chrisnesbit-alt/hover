@@ -9,14 +9,16 @@ use serde_json::{json, Value};
 use std::sync::Mutex;
 use uuid::Uuid;
 
-pub const TOOLS:[(&str,&str,&str);6]=[
+pub const TOOLS:[(&str,&str,&str);7]=[
     ("run_desktop_task","Carry out a desktop action or follow-up. Preserve the speaker's goal, constraints and references.","goal"),
     ("research_with_firecrawl","Search public web pages, scrape a URL, or build a dataset.","query_or_url"),
     ("inspect_screen","Answer a question about the active window or display layout without taking an action. Preserve the requested display.","question"),
     ("recall_memory","Find a fact the user explicitly asks to recall from local memory.","query"),
     ("save_memory","Save a short non-sensitive fact when explicitly asked.","fact"),
-    ("pause_or_stop_agent","Immediately stop a desktop run. Use on any request to stop, pause or cancel.","")
+    ("pause_or_stop_agent","Immediately stop a desktop run. Use on any request to stop, pause or cancel.",""),
+    ("point_on_screen","Visually highlight, circle, box, or point to an item on the user's screen using normalized 0.0 to 1.0 coordinates without moving the cursor.","")
 ];
+pub const OVERLAY_ANNOTATE_TTL_MS: u64 = 5500;
 pub fn fish_tool(index: usize) -> Value {
     let (name, description, arg) = TOOLS[index];
     let mut props = json!({});
@@ -28,6 +30,16 @@ pub fn fish_tool(index: usize) -> Value {
     if name == "research_with_firecrawl" {
         props["mode"] = json!({"type":"string","enum":["search","scrape","dataset"]})
     }
+    if name == "point_on_screen" {
+        props["x"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+        props["y"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+        props["w"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+        props["h"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+        props["label"] = json!({"type":"string","minLength":1,"maxLength":120});
+        props["style"] = json!({"type":"string","enum":["circle","arrow","box"]});
+        required.push("x");
+        required.push("y");
+    }
     json!({"tool_type":"client","name":name,"description":description,"parameter_mode":"strict","expects_response":true,
         "parameters":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
 }
@@ -35,7 +47,13 @@ pub fn gemini_function(index: usize) -> Value {
     let tool = fish_tool(index);
     let mut properties = tool["parameters"]["properties"].clone();
     for value in properties.as_object_mut().unwrap().values_mut() {
-        value["type"] = json!("STRING");
+        let kind = match value["type"].as_str() {
+            Some("number") => "NUMBER",
+            Some("integer") => "INTEGER",
+            Some("boolean") => "BOOLEAN",
+            _ => "STRING",
+        };
+        value["type"] = json!(kind);
         value
             .as_object_mut()
             .unwrap()
@@ -52,7 +70,74 @@ pub fn schema_for(name: &str) -> Value {
         .expect("Registered tool");
     fish_tool(i)["parameters"].clone()
 }
+struct PointAnnotation<'a> {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    label: &'a str,
+    style: &'a str,
+    ttl_ms: u64,
+}
+
+fn normalized_coord(value: &Value) -> Result<f64> {
+    let n = value.as_f64().context("Invalid tool input")?;
+    ensure!(n.is_finite() && (0.0..=1.0).contains(&n), "Invalid tool input");
+    Ok(n)
+}
+
+fn parse_point_on_screen<'a>(args: &'a Value) -> Result<PointAnnotation<'a>> {
+    let obj = args.as_object().context("Expected an argument object")?;
+    ensure!(
+        obj.keys()
+            .all(|k| matches!(k.as_str(), "x" | "y" | "w" | "h" | "label" | "style")),
+        "Unexpected tool argument"
+    );
+    let x = normalized_coord(obj.get("x").context("Invalid tool input")?)?;
+    let y = normalized_coord(obj.get("y").context("Invalid tool input")?)?;
+    let w = match obj.get("w") {
+        Some(v) if !v.is_null() => normalized_coord(v)?,
+        _ => 0.0,
+    };
+    let h = match obj.get("h") {
+        Some(v) if !v.is_null() => normalized_coord(v)?,
+        _ => 0.0,
+    };
+    let label = match obj.get("label") {
+        Some(v) if !v.is_null() => v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| {
+                s.chars().count() <= 120
+                    && s.len() <= 480
+                    && !s.chars().any(|c| c.is_control())
+            })
+            .context("Invalid tool input")?,
+        _ => "",
+    };
+    let style = match obj.get("style") {
+        Some(v) if !v.is_null() => {
+            let s = v.as_str().context("Invalid tool input")?;
+            ensure!(matches!(s, "circle" | "arrow" | "box"), "Invalid tool input");
+            s
+        }
+        _ => "circle",
+    };
+    Ok(PointAnnotation {
+        x,
+        y,
+        w,
+        h,
+        label,
+        style,
+        ttl_ms: OVERLAY_ANNOTATE_TTL_MS,
+    })
+}
+
 pub fn argument<'a>(name: &str, args: &'a Value) -> Result<&'a str> {
+    if name == "point_on_screen" {
+        return Ok(parse_point_on_screen(args)?.label);
+    }
     let (_, _, key) = TOOLS
         .iter()
         .find(|t| t.0 == name)
@@ -120,6 +205,23 @@ pub(crate) async fn client_tool_in_call(
                     .await?
             }
         },
+        "point_on_screen" => {
+            let ann = parse_point_on_screen(&args)?;
+            let label = rt.secrets().redactor.display(ann.label);
+            rt.event(
+                "overlay_annotate",
+                json!({
+                    "x": ann.x,
+                    "y": ann.y,
+                    "w": ann.w,
+                    "h": ann.h,
+                    "label": label,
+                    "style": ann.style,
+                    "ttl_ms": ann.ttl_ms,
+                }),
+            );
+            json!({"shown": true, "label": label})
+        }
         _ => bail!("Unsupported tool"),
     };
     // A speech model needs a short answer and the outcome. Keep the full
@@ -246,5 +348,51 @@ mod tests {
         assert_eq!(result["verified"], true);
         assert_eq!(result["sample"], "[address]");
         assert!(result["number"].is_null());
+    }
+
+    #[test]
+    fn point_on_screen_schema_and_argument_bounds_are_strict() {
+        let index = TOOLS
+            .iter()
+            .position(|(name, _, _)| *name == "point_on_screen")
+            .unwrap();
+        let fish = fish_tool(index);
+        assert_eq!(fish["parameters"]["additionalProperties"], false);
+        assert_eq!(fish["parameters"]["required"], json!(["x", "y"]));
+        assert_eq!(fish["parameters"]["properties"]["x"]["type"], "number");
+        assert_eq!(fish["parameters"]["properties"]["style"]["enum"], json!(["circle", "arrow", "box"]));
+
+        let gem = gemini_function(index);
+        assert_eq!(gem["parameters"]["properties"]["x"]["type"], "NUMBER");
+        assert_eq!(gem["parameters"]["properties"]["y"]["type"], "NUMBER");
+        assert_eq!(gem["parameters"]["properties"]["w"]["type"], "NUMBER");
+        assert_eq!(gem["parameters"]["properties"]["h"]["type"], "NUMBER");
+        assert_eq!(gem["parameters"]["properties"]["label"]["type"], "STRING");
+        assert_eq!(gem["parameters"]["properties"]["style"]["type"], "STRING");
+
+        assert_eq!(
+            argument(
+                "point_on_screen",
+                &json!({"x": 0.5, "y": 0.25, "w": 0.1, "h": 0.08, "label": "Save button", "style": "arrow"})
+            )
+            .unwrap(),
+            "Save button"
+        );
+        assert_eq!(
+            argument("point_on_screen", &json!({"x": 0.0, "y": 1.0})).unwrap(),
+            ""
+        );
+        for bad in [
+            json!({"x": -0.01, "y": 0.5}),
+            json!({"x": 0.5, "y": 1.01}),
+            json!({"x": 0.5}),
+            json!({"x": "0.5", "y": 0.5}),
+            json!({"x": 0.5, "y": 0.5, "w": 1.2}),
+            json!({"x": 0.5, "y": 0.5, "style": "star"}),
+            json!({"x": 0.5, "y": 0.5, "extra": true}),
+            json!({"x": 0.5, "y": 0.5, "label": "bad\nline"}),
+        ] {
+            assert!(argument("point_on_screen", &bad).is_err(), "{bad}");
+        }
     }
 }

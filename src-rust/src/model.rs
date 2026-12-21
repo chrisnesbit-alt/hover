@@ -862,6 +862,8 @@ pub struct Permissions {
     /// macOS can grant access before its event listener has attached.
     pub monitor_allowed: bool,
     pub microphone: bool,
+    #[serde(default)]
+    pub camera: bool,
 }
 
 impl Permissions {

@@ -36,6 +36,9 @@ extern "C" {
     fn rd_hit(pid: i32, wid: u32, x: f64, y: f64) -> i32;
     fn rd_post_info(pid: i32) -> *mut c_char;
     fn rd_window_private(pid: i32, x: f64, y: f64, w: f64, h: f64) -> bool;
+    fn rd_focused_secure() -> bool;
+    fn rd_live_display_context() -> *mut c_char;
+    fn rd_capture_live(display: u32, max_edge: u32, max_bytes: usize) -> *mut c_char;
     fn rd_ax(pid: i32, x: f64, y: f64, w: f64, h: f64, expected: *const c_char) -> *mut c_char;
     fn rd_capture(
         wid: u32,
@@ -78,7 +81,19 @@ fn invalidate_perms_cache() {
         *g = None;
     }
 }
+static PHYSICAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHYSICAL_ESC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn physical_input_counts() -> (u64, u64) {
+    (
+        PHYSICAL_SEQ.load(std::sync::atomic::Ordering::Relaxed),
+        PHYSICAL_ESC_SEQ.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
 extern "C" fn physical(escape: bool) {
+    PHYSICAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if escape {
+        PHYSICAL_ESC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(lock) = MONITOR.get() {
         lock.event(escape)
     }
@@ -104,6 +119,62 @@ struct Pixels {
     #[serde(default)]
     digest: String,
     words: Vec<Target>,
+}
+#[derive(serde::Deserialize)]
+struct LiveDisplayContext {
+    display_id: u32,
+    bounds: Rect,
+    #[serde(default)]
+    windows: Vec<WindowInfo>,
+}
+#[derive(serde::Deserialize)]
+struct LivePixels {
+    jpeg: String,
+    #[serde(default)]
+    bounds: Rect,
+}
+fn live_window_shield_reason(windows: &[WindowInfo]) -> Option<&'static str> {
+    for win in windows {
+        let app_lower = win.app.to_ascii_lowercase();
+        if crate::guard::vault_window(win)
+            || matches!(
+                app_lower.as_str(),
+                "securityagent" | "passwords" | "keychain access"
+            )
+        {
+            return Some("Password manager visible");
+        }
+        if private_window(win) {
+            return Some("Private browser window visible");
+        }
+    }
+    None
+}
+fn live_screen_shield_reason(windows: &[WindowInfo]) -> Option<String> {
+    if unsafe { rd_focused_secure() } {
+        return Some("Password field focused".into());
+    }
+    if let Some(reason) = live_window_shield_reason(windows) {
+        return Some(reason.into());
+    }
+    if incognito_shield_enabled() {
+        for win in windows {
+            if crate::navigation::is_browser(&win.app)
+                && unsafe {
+                    rd_window_private(
+                        win.pid as i32,
+                        win.bounds.x,
+                        win.bounds.y,
+                        win.bounds.w,
+                        win.bounds.h,
+                    )
+                }
+            {
+                return Some("Private browser window visible".into());
+            }
+        }
+    }
+    None
 }
 fn capture(win: &WindowInfo, ocr: bool, need_jpeg: bool) -> Result<(Pixels, f64)> {
     let b = win.bounds;
@@ -364,6 +435,51 @@ fn rescan_only_after_title_change_in_the_same_window() {
     assert!(!title_change_only(&before, &end));
 }
 
+#[test]
+fn live_screen_shield_blocks_vaults_and_incognito_windows() {
+    crate::guard::set_incognito_shield(true);
+    let normal = WindowInfo {
+        app: "Notes".into(),
+        title: "Meeting".into(),
+        ..Default::default()
+    };
+    let vault = WindowInfo {
+        app: "1Password".into(),
+        title: "All Items".into(),
+        ..Default::default()
+    };
+    let security_agent = WindowInfo {
+        app: "SecurityAgent".into(),
+        title: "Authenticate".into(),
+        ..Default::default()
+    };
+    let incognito = WindowInfo {
+        app: "Google Chrome".into(),
+        title: "New Incognito Tab".into(),
+        ..Default::default()
+    };
+    assert_eq!(live_window_shield_reason(&[normal.clone()]), None);
+    assert_eq!(
+        live_window_shield_reason(&[normal.clone(), vault.clone()]),
+        Some("Password manager visible")
+    );
+    assert_eq!(
+        live_window_shield_reason(&[security_agent]),
+        Some("Password manager visible")
+    );
+    assert_eq!(
+        live_window_shield_reason(&[normal.clone(), incognito.clone()]),
+        Some("Private browser window visible")
+    );
+    crate::guard::set_incognito_shield(false);
+    assert_eq!(live_window_shield_reason(&[normal, incognito]), None);
+    assert_eq!(
+        live_window_shield_reason(&[vault]),
+        Some("Password manager visible")
+    );
+    crate::guard::set_incognito_shield(true);
+}
+
 impl DesktopDriver for Native {
     fn release_capture(&self) {
         unsafe { rd_release_capture() }
@@ -396,6 +512,7 @@ impl DesktopDriver for Native {
             monitor: p & 4 != 0,
             microphone: p & 8 != 0,
             monitor_allowed: p & 16 != 0,
+            camera: p & 32 != 0,
         };
         if let Ok(mut cache) = PERMS_CACHE.lock() {
             *cache = Some((Instant::now(), perms));
@@ -409,6 +526,7 @@ impl DesktopDriver for Native {
             "accessibility" => (2, "Accessibility"),
             "monitor" => (3, "ListenEvent"),
             "microphone" => (4, "Microphone"),
+            "camera" => (5, "Camera"),
             _ => bail!("Unknown permission"),
         };
         unsafe { rd_request(id) };
@@ -496,6 +614,63 @@ impl DesktopDriver for Native {
     }
     fn observe(&self, pixels: bool) -> Result<Frame> {
         self.read_window(pixels, None)
+    }
+    fn capture_live_screen(&self, max_edge: u32, max_bytes: usize) -> Result<LiveScreenFrame> {
+        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
+            .context("No active display available")?;
+        if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
+            self.release_capture();
+            return Ok(LiveScreenFrame {
+                jpeg: String::new(),
+                shielded: true,
+                reason,
+                display_bounds: ctx.bounds,
+            });
+        }
+        ensure!(
+            self.permissions().capture,
+            "Screen capture unavailable. Check Screen Recording permission."
+        );
+        let capped_edge = if max_edge == 0 {
+            1280
+        } else {
+            max_edge.min(2560)
+        };
+        let capped_bytes = if max_bytes == 0 { 44_000 } else { max_bytes };
+        let data: LivePixels =
+            decode(unsafe { rd_capture_live(ctx.display_id, capped_edge, capped_bytes) })
+                .context("Screen capture unavailable. Check Screen Recording permission.")?;
+        // Re-verify privacy right after capture so a newly opened password field
+        // or private window never leaks a frame.
+        if let Some(after) = decode::<LiveDisplayContext>(unsafe { rd_live_display_context() }) {
+            if let Some(reason) = live_screen_shield_reason(&after.windows) {
+                self.release_capture();
+                return Ok(LiveScreenFrame {
+                    jpeg: String::new(),
+                    shielded: true,
+                    reason,
+                    display_bounds: after.bounds,
+                });
+            }
+        } else if unsafe { rd_focused_secure() } {
+            self.release_capture();
+            return Ok(LiveScreenFrame {
+                jpeg: String::new(),
+                shielded: true,
+                reason: "Password field focused".into(),
+                display_bounds: ctx.bounds,
+            });
+        }
+        Ok(LiveScreenFrame {
+            jpeg: data.jpeg,
+            shielded: false,
+            reason: String::new(),
+            display_bounds: if data.bounds.valid() {
+                data.bounds
+            } else {
+                ctx.bounds
+            },
+        })
     }
     fn observe_display(&self, display: u32, pixels: bool) -> Result<Frame> {
         self.read_window(pixels, Some(display))

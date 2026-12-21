@@ -29,6 +29,7 @@ const toolIcons = new Map([
   ['save_memory', 'stack'],
   ['recall_memory', 'stack'],
   ['inspect_screen', 'monitor'],
+  ['point_on_screen', 'crosshair'],
   ['run_desktop_task', 'cursor-click'],
   ['control_app_ui', 'squares-four'],
   ['control_studio', 'sliders-horizontal'],

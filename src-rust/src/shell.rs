@@ -169,11 +169,35 @@ fn toggle_tile(app: &AppHandle) {
     }
 }
 
+#[derive(Default)]
+struct OverlayState {
+    camera: bool,
+    screen: bool,
+    shielded: bool,
+    reason: String,
+    annotated: bool,
+    annotated_at: Option<std::time::Instant>,
+    takeover_until: Option<std::time::Instant>,
+}
+impl OverlayState {
+    fn vision_active(&self) -> bool {
+        self.camera || self.screen
+    }
+    fn keep_visible(&self) -> bool {
+        self.vision_active()
+            || self.annotated
+            || self
+                .takeover_until
+                .is_some_and(|until| std::time::Instant::now() < until)
+    }
+}
+
 struct Desktop {
     place: Mutex<WidgetPlace>,
     rt: Arc<Runtime>,
     voice: Voice,
     voice_workspace_widget: Mutex<Option<bool>>,
+    overlay: Mutex<OverlayState>,
     connections: Connections,
     link: tokio::sync::Mutex<Option<bridge::Server>>,
     receipts: Mutex<HashMap<String, (String, oneshot::Sender<bool>)>>,
@@ -539,6 +563,142 @@ fn send(app: &AppHandle, to: &str, kind: &str, payload: &Value) {
     let _ = app.emit_to(to, "desk", json!({"kind":kind,"payload":payload}));
 }
 static OVERLAY_ID: AtomicU64 = AtomicU64::new(0);
+fn expand_overlay(app: &AppHandle) {
+    if !OVERLAY {
+        return;
+    }
+    let Some(w) = app.get_webview_window("overlay") else {
+        return;
+    };
+    let _ = w.set_ignore_cursor_events(true);
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn rd_overlay_display(window: *mut std::ffi::c_void, display: u32);
+        }
+        if let Ok(ns) = w.ns_window() {
+            unsafe { rd_overlay_display(ns, 0) };
+            return;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let monitor = app
+            .cursor_position()
+            .ok()
+            .and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten())
+            .or_else(|| app.primary_monitor().ok().flatten())
+            .or_else(|| app.available_monitors().ok().and_then(|m| m.into_iter().next()));
+        if let Some(m) = monitor {
+            let area = m.work_area();
+            let _ = w.set_size(area.size);
+            let _ = w.set_position(area.position);
+        }
+    }
+    let _ = w.show();
+}
+fn apply_vision_state(app: &AppHandle, payload: &Value, notify_widget: bool) {
+    let merged = if let Some(state) = app.try_state::<Desktop>() {
+        let mut st = state.overlay.lock().unwrap();
+        if let Some(cam) = payload.get("camera").and_then(Value::as_bool) {
+            st.camera = cam;
+        }
+        if let Some(scr) = payload.get("screen").and_then(Value::as_bool) {
+            st.screen = scr;
+        }
+        if let Some(sh) = payload.get("shielded").and_then(Value::as_bool) {
+            st.shielded = sh;
+        } else if !st.screen {
+            st.shielded = false;
+        }
+        if let Some(r) = payload.get("reason").and_then(Value::as_str) {
+            st.reason = crate::model::short(r, 160);
+        } else if !st.shielded {
+            st.reason.clear();
+        }
+        let vision_active = st.vision_active();
+        let keep = st.keep_visible();
+        let out = json!({
+            "id": payload["id"].as_str().unwrap_or_default(),
+            "camera": st.camera,
+            "screen": st.screen,
+            "shielded": st.shielded,
+            "reason": st.reason,
+        });
+        drop(st);
+        if OVERLAY {
+            if vision_active {
+                OVERLAY_ID.fetch_add(1, Ordering::SeqCst);
+                expand_overlay(app);
+            } else if !keep {
+                hide(app, "overlay");
+            }
+        }
+        out
+    } else {
+        payload.clone()
+    };
+    send(app, "console", "vision_state", &merged);
+    if OVERLAY {
+        send(app, "overlay", "vision_state", &merged);
+    }
+    if notify_widget {
+        send(app, "widget", "vision_state", &merged);
+    }
+}
+fn clear_overlay_annotations(app: &AppHandle) {
+    let keep = if let Some(state) = app.try_state::<Desktop>() {
+        let mut st = state.overlay.lock().unwrap();
+        st.annotated = false;
+        st.annotated_at = None;
+        st.keep_visible()
+    } else {
+        false
+    };
+    if OVERLAY {
+        send(app, "overlay", "overlay_clear", &json!({}));
+        if !keep {
+            OVERLAY_ID.fetch_add(1, Ordering::SeqCst);
+            hide(app, "overlay");
+        }
+    }
+}
+fn emit_overlay_takeover(app: &AppHandle, reason: &str) {
+    if !OVERLAY {
+        return;
+    }
+    if let Some(state) = app.try_state::<Desktop>() {
+        let mut st = state.overlay.lock().unwrap();
+        st.annotated = false;
+        st.annotated_at = None;
+        st.takeover_until = Some(std::time::Instant::now() + Duration::from_millis(1900));
+    }
+    expand_overlay(app);
+    send(app, "overlay", "overlay_clear", &json!({}));
+    send(
+        app,
+        "overlay",
+        "overlay_takeover",
+        &json!({"message": "You're in control", "reason": reason}),
+    );
+    let id = OVERLAY_ID.fetch_add(1, Ordering::SeqCst) + 1;
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1950)).await;
+        if OVERLAY_ID.load(Ordering::SeqCst) == id {
+            let keep = if let Some(d) = app.try_state::<Desktop>() {
+                let mut st = d.overlay.lock().unwrap();
+                st.takeover_until = None;
+                st.keep_visible()
+            } else {
+                false
+            };
+            if !keep {
+                hide(&app, "overlay");
+            }
+        }
+    });
+}
 #[cfg(target_os = "macos")]
 static DISPLAY_PICKER_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
@@ -612,9 +772,60 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
             );
             return;
         }
-        #[cfg(target_os = "macos")]
         "voice_state" if payload["active"] == false => {
+            #[cfg(target_os = "macos")]
             source_display_picker(app, None, 0);
+            apply_vision_state(
+                app,
+                &json!({
+                    "id": payload["id"].as_str().unwrap_or_default(),
+                    "camera": false,
+                    "screen": false,
+                    "shielded": false,
+                    "reason": "",
+                }),
+                false,
+            );
+        }
+        "vision_frame" => {
+            send(app, "widget", kind, &payload);
+            return;
+        }
+        "vision_state" => {
+            apply_vision_state(app, &payload, true);
+            return;
+        }
+        "overlay_annotate" if OVERLAY => {
+            if let Some(state) = app.try_state::<Desktop>() {
+                let mut st = state.overlay.lock().unwrap();
+                st.annotated = true;
+                st.annotated_at = Some(std::time::Instant::now());
+            }
+            expand_overlay(app);
+            send(app, "overlay", "overlay_annotate", &payload);
+            let ttl_ms = payload["ttl_ms"]
+                .as_u64()
+                .unwrap_or(5500)
+                .clamp(1000, 30_000);
+            let id = OVERLAY_ID.fetch_add(1, Ordering::SeqCst) + 1;
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(ttl_ms + 450)).await;
+                if OVERLAY_ID.load(Ordering::SeqCst) == id {
+                    let keep = if let Some(d) = app.try_state::<Desktop>() {
+                        let mut st = d.overlay.lock().unwrap();
+                        st.annotated = false;
+                        st.annotated_at = None;
+                        st.keep_visible()
+                    } else {
+                        false
+                    };
+                    if !keep {
+                        hide(&app, "overlay");
+                    }
+                }
+            });
+            return;
         }
 
         "settings" => {
@@ -674,7 +885,7 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                 source_display_picker(app, None, 0);
             }
             hide(app, "confirm");
-            hide(app, "overlay");
+            clear_overlay_annotations(app);
         }
         "voice_asset" => {
             send(app, "widget", kind, &payload);
@@ -798,7 +1009,18 @@ fn retire_overlay(app: &AppHandle, ms: u64) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(ms)).await;
         if OVERLAY_ID.load(Ordering::SeqCst) == id {
-            hide(&app, "overlay")
+            let (keep, vision) = app
+                .try_state::<Desktop>()
+                .map(|d| {
+                    let st = d.overlay.lock().unwrap();
+                    (st.keep_visible(), st.vision_active())
+                })
+                .unwrap_or((false, false));
+            if vision {
+                expand_overlay(&app);
+            } else if !keep {
+                hide(&app, "overlay");
+            }
         }
     });
 }
@@ -1438,6 +1660,7 @@ impl Desktop {
                     .await;
             }
             "voice_input" if label == "widget" => {
+                // Passes audio, end, text, video, and duplex_video to the active voice session.
                 let k = arg(&data, "kind")?;
                 let value = arg(&data, "value")?;
                 if k == "text" {
@@ -1447,6 +1670,54 @@ impl Desktop {
                     );
                 }
                 self.voice.input(arg(&data, "id")?, k, value)?;
+            }
+            "vision_screen" => {
+                let id = arg(&data, "id")?;
+                let enabled = data["enabled"] == true;
+                self.voice.set_screen_vision(rt.clone(), id, enabled)?;
+            }
+            "vision_status" => {
+                let payload = json!({
+                    "id": data["id"].as_str().unwrap_or_default(),
+                    "camera": data["camera"] == true,
+                    "screen": data["screen"] == true,
+                    "shielded": data["shielded"] == true,
+                    "reason": crate::model::short(data["reason"].as_str().unwrap_or_default(), 160),
+                });
+                apply_vision_state(app, &payload, false);
+            }
+            "vision_toggle" if label == "console" => {
+                let source = arg(&data, "source")?;
+                ensure!(
+                    matches!(source, "camera" | "screen" | "stop"),
+                    "Unknown vision source"
+                );
+                send(app, "widget", "vision_toggle", &json!({"source": source}));
+            }
+            "vision_preview" if label == "widget" => {
+                if self.voice.current(arg(&data, "id")?)
+                    && app
+                        .get_webview_window("console")
+                        .is_some_and(|w| w.is_visible().unwrap_or(false))
+                {
+                    let jpeg = data["jpeg"].as_str().unwrap_or_default();
+                    ensure!(jpeg.len() <= 96_000, "Preview frame too large");
+                    send(
+                        app,
+                        "console",
+                        "vision_preview",
+                        &json!({
+                            "id": data["id"],
+                            "jpeg": jpeg,
+                            "camera": data["camera"] == true,
+                            "screen": data["screen"] == true,
+                            "shielded": data["shielded"] == true,
+                        }),
+                    );
+                }
+            }
+            "overlay_clear" => {
+                clear_overlay_annotations(app);
             }
             "voice_tool" if label == "widget" => {
                 ensure!(
@@ -1737,6 +2008,19 @@ fn windows(app: &AppHandle) -> Result<()> {
         .min_inner_size(940., 660.)
         .center()
         .on_navigation(internal)
+        .on_permission_request(|view, kind| {
+            let local = view.url().ok().as_ref().is_some_and(internal);
+            if local
+                && matches!(
+                    kind,
+                    PermissionKind::Microphone | PermissionKind::Camera | PermissionKind::Autoplay
+                )
+            {
+                PermissionResponse::Allow
+            } else {
+                PermissionResponse::Default
+            }
+        })
         .visible(false)
         .background_color(tauri::webview::Color(249, 251, 254, 255))
         .build()?;
@@ -1771,7 +2055,10 @@ fn windows(app: &AppHandle) -> Result<()> {
             let local = view.url().ok().as_ref().is_some_and(internal);
             if view.label() == "widget"
                 && local
-                && matches!(kind, PermissionKind::Microphone | PermissionKind::Autoplay)
+                && matches!(
+                    kind,
+                    PermissionKind::Microphone | PermissionKind::Camera | PermissionKind::Autoplay
+                )
             {
                 PermissionResponse::Allow
             } else {
@@ -1862,6 +2149,7 @@ fn startup(app: &AppHandle) -> Result<()> {
         setup: Default::default(),
         fish_voice_change: Default::default(),
         voice_workspace_widget: Default::default(),
+        overlay: Default::default(),
     });
     // Apply the interactive default before any webview reads its first snapshot.
     if std::env::var_os("REFLEXDESK_START_DRY_RUN").is_none() {
@@ -1938,17 +2226,53 @@ fn startup(app: &AppHandle) -> Result<()> {
         let mut was_widget_active = true;
         let mut permissions = device.permissions();
         let mut palette = crate::theme::omarchy_stamp(rt.preferences().theme);
+        let (mut last_phys, mut last_esc) = crate::platform::physical_input_counts();
         loop {
             let epoch = rt.lock.emergencies();
             if epoch != stopped {
                 stopped = epoch;
+                let had_activity = previous != "idle"
+                    || voice.busy()
+                    || handle
+                        .try_state::<Desktop>()
+                        .is_some_and(|d| d.overlay.lock().unwrap().annotated);
                 voice.close();
                 rt.stop();
+                if had_activity {
+                    emit_overlay_takeover(&handle, "escape");
+                }
             }
             let state = rt.lock.state();
             if state != previous {
+                if previous == "running" && state == "paused" {
+                    emit_overlay_takeover(&handle, "mouse");
+                }
                 display_event(&handle, "state", json!({"state":state}));
                 previous = state;
+            }
+            let (phys, esc) = crate::platform::physical_input_counts();
+            let annotated_for = handle
+                .try_state::<Desktop>()
+                .and_then(|d| {
+                    let st = d.overlay.lock().unwrap();
+                    st.annotated
+                        .then_some(st.annotated_at.map(|at| at.elapsed()))
+                        .flatten()
+                });
+            if let Some(elapsed) = annotated_for {
+                if elapsed >= Duration::from_millis(600) {
+                    if esc > last_esc {
+                        emit_overlay_takeover(&handle, "escape");
+                    } else if phys >= last_phys.saturating_add(4) {
+                        emit_overlay_takeover(&handle, "mouse");
+                    }
+                } else {
+                    last_phys = phys;
+                    last_esc = esc;
+                }
+            } else {
+                last_phys = phys;
+                last_esc = esc;
             }
             if last_reconcile.elapsed() >= Duration::from_millis(1600) {
                 last_reconcile = std::time::Instant::now();
@@ -1989,9 +2313,14 @@ fn startup(app: &AppHandle) -> Result<()> {
                     display_event(&handle, "settings", rt.snapshot());
                 }
             }
-            let wait = Duration::from_millis(1600)
-                .saturating_sub(last_reconcile.elapsed())
-                .max(Duration::from_millis(50));
+            let reconcile_rem =
+                Duration::from_millis(1600).saturating_sub(last_reconcile.elapsed());
+            let wait = if annotated_for.is_some() {
+                reconcile_rem.min(Duration::from_millis(120))
+            } else {
+                reconcile_rem
+            }
+            .max(Duration::from_millis(50));
             seq = rt.lock.wait_change(seq, wait);
         }
     });

@@ -44,6 +44,67 @@ void rd_track_overlay(void *handle) {
     NSWindow *window = (__bridge NSWindow *)handle;
     onMain(^{ atomic_store(&overlayWindowNumber, window ? window.windowNumber : 0); });
 }
+static CGDirectDisplayID screenID(NSScreen *screen);
+static CGDirectDisplayID displayForRect(CGRect window);
+static NSDictionary *top(void);
+void rd_overlay_display(void *handle, uint32_t targetDisplay) {
+    NSWindow *window = (__bridge NSWindow *)handle;
+    if (!window) return;
+    onMain(^{
+        NSScreen *screen = nil;
+        if (targetDisplay) {
+            for (NSScreen *candidate in NSScreen.screens) {
+                if (screenID(candidate) == targetDisplay) {
+                    screen = candidate;
+                    break;
+                }
+            }
+        }
+        if (!screen) {
+            NSDictionary *front = top();
+            if (front) {
+                NSDictionary *b = front[@"bounds"];
+                CGRect r = CGRectMake([b[@"x"] doubleValue], [b[@"y"] doubleValue],
+                                      [b[@"w"] doubleValue], [b[@"h"] doubleValue]);
+                CGDirectDisplayID activeDisplay = displayForRect(r);
+                if (activeDisplay) {
+                    for (NSScreen *candidate in NSScreen.screens) {
+                        if (screenID(candidate) == activeDisplay) {
+                            screen = candidate;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!screen) screen = hoverWidget.screen;
+        if (!screen) {
+            NSPoint mouse = NSEvent.mouseLocation;
+            for (NSScreen *candidate in NSScreen.screens) {
+                if (NSPointInRect(mouse, candidate.frame)) {
+                    screen = candidate;
+                    break;
+                }
+            }
+        }
+        if (!screen) screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+        if (!screen) return;
+        NSRect frame = screen.visibleFrame;
+        window.opaque = NO;
+        window.backgroundColor = NSColor.clearColor;
+        window.hasShadow = NO;
+        window.ignoresMouseEvents = YES;
+        window.hidesOnDeactivate = NO;
+        window.level = NSStatusWindowLevel;
+        window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+        if (!NSEqualRects(window.frame, frame)) {
+            [window setFrame:frame display:NO animate:NO];
+        }
+        atomic_store(&overlayWindowNumber, window.windowNumber);
+        [window orderFrontRegardless];
+    });
+}
 bool rd_widget_active(void *handle) {
     NSWindow *window = (__bridge NSWindow *)handle;
     __block bool active = false;
@@ -1466,6 +1527,10 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
 }
 @end
 static RDWindowStream *feed = nil;
+static SCContentFilter *liveFilter API_AVAILABLE(macos(14.0)) = nil;
+static CGDirectDisplayID liveFilterDisplay = 0;
+static CFAbsoluteTime liveFilterStamp = 0;
+static NSString *const liveFilterLock = @"RDLiveFilterLock";
 void rd_release_capture(void) {
     @autoreleasepool {
         RDWindowStream *old = nil;
@@ -1474,6 +1539,13 @@ void rd_release_capture(void) {
             feed = nil;
         }
         [old end];
+        if (@available(macOS 14.0, *)) {
+            @synchronized(liveFilterLock) {
+                liveFilter = nil;
+                liveFilterDisplay = 0;
+                liveFilterStamp = 0;
+            }
+        }
     }
 }
 static id windowFrame(CGWindowID wid, SCContentFilter *filter, SCStreamConfiguration *config) {
@@ -1657,6 +1729,270 @@ char *rd_capture(unsigned int wid, double x, double y, double w, double h, bool 
     }
 }
 
+static bool elementIsSecure(AXUIElementRef el) {
+    if (!el) return false;
+    NSString *subrole = validText(attribute(el, @"AXSubrole"));
+    if ([subrole isEqualToString:@"AXSecureTextField"]) return true;
+    NSString *role = validText(attribute(el, @"AXRole"));
+    if ([role isEqualToString:@"AXSecureTextField"]) return true;
+    return false;
+}
+
+bool rd_focused_secure(void) {
+    @autoreleasepool {
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        NSString *bundle = front.bundleIdentifier.lowercaseString ?: @"";
+        if ([bundle isEqualToString:@"com.apple.securityagent"] ||
+            [bundle isEqualToString:@"com.apple.passwords"] ||
+            [bundle isEqualToString:@"com.apple.keychainaccess"]) {
+            return true;
+        }
+        if (!AXIsProcessTrusted()) return false;
+        AXUIElementRef sys = AXUIElementCreateSystemWide();
+        if (sys) {
+            AXUIElementSetMessagingTimeout(sys, 0.05);
+            id focused = attribute(sys, @"AXFocusedUIElement");
+            CFRelease(sys);
+            if (focused && elementIsSecure((__bridge AXUIElementRef)focused)) return true;
+        }
+        pid_t pid = front.processIdentifier;
+        if (pid == getpid()) pid = atomic_load(&lastExternalApp);
+        if (pid > 0 && pid != getpid()) {
+            AXUIElementRef app = AXUIElementCreateApplication(pid);
+            if (app) {
+                AXUIElementSetMessagingTimeout(app, 0.05);
+                id focused = attribute(app, @"AXFocusedUIElement");
+                CFRelease(app);
+                if (focused && elementIsSecure((__bridge AXUIElementRef)focused)) return true;
+            }
+        }
+        return false;
+    }
+}
+
+char *rd_live_display_context(void) {
+    @autoreleasepool {
+        CGDirectDisplayID targetDisplay = 0;
+        NSDictionary *front = top();
+        if (front) {
+            NSDictionary *b = front[@"bounds"];
+            CGRect r = CGRectMake([b[@"x"] doubleValue], [b[@"y"] doubleValue],
+                                  [b[@"w"] doubleValue], [b[@"h"] doubleValue]);
+            targetDisplay = displayForRect(r);
+        }
+        if (!targetDisplay) {
+            __block CGDirectDisplayID widgetDisp = 0;
+            onMain(^{ widgetDisp = screenID(hoverWidget.screen); });
+            targetDisplay = widgetDisp;
+        }
+        if (!targetDisplay || !CGDisplayIsActive(targetDisplay)) {
+            targetDisplay = CGMainDisplayID();
+        }
+        CGRect dbounds = CGDisplayBounds(targetDisplay);
+        NSMutableArray *windows = [NSMutableArray new];
+        for (NSDictionary *d in visibleWindows()) {
+            pid_t pid = [d[(id)kCGWindowOwnerPID] intValue];
+            if (pid == getpid()) continue;
+            if ([d[(id)kCGWindowAlpha] doubleValue] < 0.05) continue;
+            if ([d[(id)kCGWindowLayer] intValue] < 0) continue;
+            CGRect r = windowRect(d);
+            if (r.size.width < 20 || r.size.height < 20) continue;
+            if (!CGRectIntersectsRect(r, dbounds)) continue;
+            NSString *owner = d[(id)kCGWindowOwnerName] ?: @"";
+            if ([@[ @"Dock", @"Window Server", @"WindowManager", @"Control Center" ] containsObject:owner])
+                continue;
+            [windows addObject:@{
+                @"id" : d[(id)kCGWindowNumber] ?: @0,
+                @"pid" : @(pid),
+                @"app" : owner,
+                @"title" : d[(id)kCGWindowName] ?: @"",
+                @"bounds" : box(r)
+            }];
+        }
+        return encoded(@{
+            @"display_id" : @(targetDisplay),
+            @"bounds" : box(dbounds),
+            @"windows" : windows
+        });
+    }
+}
+
+static NSData *encodeJpegQuality(CGImageRef image, double quality) {
+    NSMutableData *data = [NSMutableData new];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, NULL);
+    if (!dest) return nil;
+    CGImageDestinationAddImage(
+        dest, image,
+        (__bridge CFDictionaryRef)@{(id)kCGImageDestinationLossyCompressionQuality : @(quality)});
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    return ok ? data : nil;
+}
+
+static CGImageRef scaleCGImage(CGImageRef image, size_t width, size_t height) {
+    if (!image || width < 2 || height < 2) return NULL;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return NULL;
+    CGContextRef ctx = CGBitmapContextCreate(
+        NULL, width, height, 8, 0, cs, kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NULL;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height), image);
+    CGImageRef scaled = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return scaled;
+}
+
+static NSData *encodeJpegWithinBudget(CGImageRef image, size_t maxBytes) {
+    static const double qualities[] = {0.76, 0.64, 0.52, 0.40, 0.30, 0.22};
+    for (size_t i = 0; i < sizeof(qualities) / sizeof(qualities[0]); i++) {
+        NSData *data = encodeJpegQuality(image, qualities[i]);
+        if (data && (maxBytes == 0 || data.length <= maxBytes)) return data;
+    }
+    if (maxBytes == 0) return nil;
+    CGImageRef current = CGImageRetain(image);
+    static const double lowQualities[] = {0.45, 0.32, 0.22, 0.15};
+    for (int pass = 0; pass < 2; pass++) {
+        size_t w = MAX((size_t)2, (size_t)llround((double)CGImageGetWidth(current) * 0.75) & ~(size_t)1);
+        size_t h = MAX((size_t)2, (size_t)llround((double)CGImageGetHeight(current) * 0.75) & ~(size_t)1);
+        CGImageRef next = scaleCGImage(current, w, h);
+        CGImageRelease(current);
+        if (!next) return nil;
+        current = next;
+        for (size_t i = 0; i < sizeof(lowQualities) / sizeof(lowQualities[0]); i++) {
+            NSData *data = encodeJpegQuality(current, lowQualities[i]);
+            if (data && data.length <= maxBytes) {
+                CGImageRelease(current);
+                return data;
+            }
+        }
+    }
+    CGImageRelease(current);
+    return nil;
+}
+
+static SCContentFilter *liveDisplayFilter(CGDirectDisplayID requestedDisplay, CGDirectDisplayID *resolvedOut)
+    API_AVAILABLE(macos(14.0)) {
+    CGDirectDisplayID targetId = requestedDisplay ? requestedDisplay : CGMainDisplayID();
+    @synchronized(liveFilterLock) {
+        if (liveFilter && liveFilterDisplay == targetId &&
+            CFAbsoluteTimeGetCurrent() - liveFilterStamp < 3.0) {
+            if (resolvedOut) *resolvedOut = liveFilterDisplay;
+            return liveFilter;
+        }
+    }
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    __block SCContentFilter *built = nil;
+    __block CGDirectDisplayID foundId = 0;
+    pid_t selfPid = getpid();
+    [SCShareableContent
+        getShareableContentExcludingDesktopWindows:NO
+                               onScreenWindowsOnly:YES
+                                 completionHandler:^(SCShareableContent *c, NSError *err) {
+                                     (void)err;
+                                     if (c && c.displays.count) {
+                                         SCDisplay *display = nil;
+                                         for (SCDisplay *cand in c.displays) {
+                                             if (cand.displayID == targetId) {
+                                                 display = cand;
+                                                 break;
+                                             }
+                                         }
+                                         if (!display) display = c.displays.firstObject;
+                                         if (display) {
+                                             foundId = display.displayID;
+                                             SCRunningApplication *selfApp = nil;
+                                             for (SCRunningApplication *app in c.applications) {
+                                                 if (app.processID == selfPid) {
+                                                     selfApp = app;
+                                                     break;
+                                                 }
+                                             }
+                                             if (selfApp) {
+                                                 built = [[SCContentFilter alloc]
+                                                     initWithDisplay:display
+                                               excludingApplications:@[ selfApp ]
+                                                    exceptingWindows:@[]];
+                                             } else {
+                                                 NSMutableArray<SCWindow *> *excluded = [NSMutableArray new];
+                                                 for (SCWindow *win in c.windows) {
+                                                     if (win.owningApplication.processID == selfPid) {
+                                                         [excluded addObject:win];
+                                                     }
+                                                 }
+                                                 built = [[SCContentFilter alloc]
+                                                      initWithDisplay:display
+                                                     excludingWindows:excluded];
+                                             }
+                                         }
+                                     }
+                                     dispatch_semaphore_signal(ready);
+                                 }];
+    if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 1600 * NSEC_PER_MSEC)) || !built)
+        return nil;
+    @synchronized(liveFilterLock) {
+        liveFilter = built;
+        liveFilterDisplay = foundId;
+        liveFilterStamp = CFAbsoluteTimeGetCurrent();
+    }
+    if (resolvedOut) *resolvedOut = foundId;
+    return built;
+}
+
+char *rd_capture_live(uint32_t displayId, uint32_t maxEdge, size_t maxBytes) {
+    @autoreleasepool {
+        if (!CGPreflightScreenCaptureAccess()) return NULL;
+        if (@available(macOS 14.0, *)) {
+            CGDirectDisplayID resolved = 0;
+            SCContentFilter *filter = liveDisplayFilter(displayId, &resolved);
+            if (!filter || !resolved) return NULL;
+            CGRect dbounds = CGDisplayBounds(resolved);
+            double dw = dbounds.size.width > 0 ? dbounds.size.width : 1280.0;
+            double dh = dbounds.size.height > 0 ? dbounds.size.height : 720.0;
+            double cap = maxEdge > 0 ? (double)maxEdge : 1280.0;
+            double longest = MAX(dw, dh);
+            double scale = longest > cap ? (cap / longest) : 1.0;
+            size_t outW = MAX((size_t)2, (size_t)llround(dw * scale) & ~(size_t)1);
+            size_t outH = MAX((size_t)2, (size_t)llround(dh * scale) & ~(size_t)1);
+            SCStreamConfiguration *config = [SCStreamConfiguration new];
+            config.width = outW;
+            config.height = outH;
+            config.showsCursor = YES;
+            config.scalesToFit = YES;
+            config.capturesAudio = NO;
+            dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+            __block id owner = nil;
+            [SCScreenshotManager
+                captureImageWithFilter:filter
+                         configuration:config
+                     completionHandler:^(CGImageRef image, NSError *error) {
+                         (void)error;
+                         if (image) owner = (__bridge id)image;
+                         dispatch_semaphore_signal(ready);
+                     }];
+            if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC)) ||
+                !owner) {
+                @synchronized(liveFilterLock) {
+                    liveFilter = nil;
+                    liveFilterDisplay = 0;
+                    liveFilterStamp = 0;
+                }
+                return NULL;
+            }
+            CGImageRef image = (__bridge CGImageRef)owner;
+            NSData *jpeg = encodeJpegWithinBudget(image, maxBytes);
+            if (!jpeg) return NULL;
+            return encoded(@{
+                @"jpeg" : [jpeg base64EncodedStringWithOptions:0],
+                @"bounds" : box(dbounds)
+            });
+        }
+        return NULL;
+    }
+}
+
 static const int64_t rdTag = 0x52444658;
 static CFMachPortRef eventTap;
 static _Atomic bool listening = false;
@@ -1731,6 +2067,10 @@ int rd_permissions(void) {
                ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] ==
                         AVAuthorizationStatusAuthorized
                     ? 8
+                    : 0) |
+               ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] ==
+                        AVAuthorizationStatusAuthorized
+                    ? 32
                     : 0);
     }
 }
@@ -1746,6 +2086,11 @@ void rd_request(int kind) {
               CGRequestListenEventAccess();
           } else if (kind == 4) {
               [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                                       completionHandler:^(BOOL ok) {
+                                         (void)ok;
+                                       }];
+          } else if (kind == 5) {
+              [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
                                        completionHandler:^(BOOL ok) {
                                          (void)ok;
                                        }];

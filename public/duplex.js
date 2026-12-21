@@ -273,6 +273,31 @@ export class DuplexPeer {
       this.fail('Voice channel unavailable')
     }
   }
+  sendVideoFrame(base64Jpeg) {
+    if (this.ending || this.reconnecting || typeof base64Jpeg !== 'string' || !base64Jpeg) return false
+    if (this.direct) {
+      if (base64Jpeg.length > 65536) return false
+      this.direct.input('duplex_video', base64Jpeg)
+      return true
+    }
+    const leg = this.leg
+    if (!leg?.established || leg.draining || !open(leg.events)) return false
+    if ((leg.events.bufferedAmount || 0) > 65536) return false
+    const payload = JSON.stringify({
+      event_type: 'input.video.append',
+      mime_type: 'image/jpeg',
+      data: base64Jpeg,
+      stream_id: 'main',
+    })
+    const cap = Math.min(65536, leg.pc?.sctp?.maxMessageSize || 65536)
+    if (payload.length > cap) return false
+    try {
+      leg.events.send(payload)
+      return true
+    } catch {
+      return false
+    }
+  }
   setMuted(value) {
     this.muted = value
     this.mic.enabled = !this.ending && !this.reconnecting && !value

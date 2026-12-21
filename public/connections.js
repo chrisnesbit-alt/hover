@@ -18,6 +18,7 @@ const permissionNames = {
   monitor: 'Input monitoring',
   capture: 'Screen recording',
   microphone: 'Microphone',
+  camera: 'Camera',
 }
 const sections = {
   planner: 'Execution',
@@ -34,7 +35,7 @@ ${sw('incognito_shield', 'Incognito shield', 'Avoid reading anything in Incognit
 ${sw('pixels', 'Include window images', 'Share a screenshot when possible. Hide private content before you start.')}
 ${sw('thumbnails', 'Save local previews', 'Keep small screenshots in your activity log. Exports include these images.')}
 </div>
-<div class="group"><h2>System permissions</h2><p class="hint">Desktop control uses Accessibility and Input Monitoring. Access updates automatically. Images and voice are optional.</p>
+<div class="group"><h2>System permissions</h2><p class="hint">Desktop control uses Accessibility and Input Monitoring. Access updates automatically. Images, camera and voice are optional.</p>
 <div class="provider-line" id="repair-access" hidden><span><strong>Already enabled?</strong><small>Remove the old Hover entry, then add this copy.</small></span><button type="button" class="soft" data-action="reveal-app">Show Hover in Finder</button></div>
 ${Object.entries(permissionNames)
   .map(
@@ -191,8 +192,8 @@ export function connections({ send, save, refresh, current, notify, protect }) {
     $('#gemini-audio').hidden = !googleVoice(voice)
     $('#gemini-mode').textContent =
       voice === 'duplex'
-        ? 'Audio only. Google bills connected time, even on mute. End the call to stop billing.'
-        : 'Press Space to interrupt a reply. Your mic pauses during playback to prevent echo.'
+        ? 'Audio and live 1 FPS vision. Google bills connected time, even on mute. End the call to stop billing.'
+        : 'Audio and live 1 FPS vision. Press Space to interrupt a reply. Your mic pauses during playback to prevent echo.'
     $('#text-hint').hidden = voice !== 'text'
     $('#mic').disabled = voice === 'text'
     $('#mic-options').hidden = voice === 'text'

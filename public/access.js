@@ -17,15 +17,17 @@ export function accessPrompt(state, issue = '', setup = false) {
     )
   const access = desktopAccess(p)
   const enable = desktop && !state.prefs.screen
-  const focus = /^Check (Accessibility|Input Monitoring|Screen Recording) in Desktop setup\.$/.exec(issue)?.[1]
+  const focus = /^Check (Accessibility|Input Monitoring|Screen Recording|Camera) in Desktop setup\.$/.exec(issue)?.[1]
   const steps =
-    !desktop || (!setup && focus === 'Screen Recording')
+    !desktop || (!setup && (focus === 'Screen Recording' || focus === 'Camera'))
       ? []
       : setup || !focus
         ? access.missing
         : access.missing.filter(([, label]) => label === focus)
   if (/Screen Recording|Screen capture/i.test(issue) && !p.capture)
     steps.push(['capture', 'Screen Recording'])
+  if (/camera|webcam/i.test(issue) && !p.camera)
+    steps.push(['camera', 'Camera'])
   if (/microphone|audio input|NotAllowedError/i.test(issue) && !p.microphone)
     steps.push(['microphone', 'Microphone'])
   if (enable)

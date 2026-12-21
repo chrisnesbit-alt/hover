@@ -5027,3 +5027,515 @@ body.live #session[data-view='voice'] .talk .mic:hover:not(:disabled) {
 .choice-option[aria-selected='true']:hover:not([aria-disabled='true']) {
   background: color-mix(in oklab, var(--theme-accent) 18%, var(--theme-background));
 }
+
+/* ==========================================================================
+   Skydive Companion: Live Vision Controls, PiP Preview & Full-Screen Overlay
+   ========================================================================== */
+
+.vision-cam[aria-pressed='true'],
+.vision-screen[aria-pressed='true'] {
+  color: var(--accent);
+  background: color-mix(in oklab, var(--theme-accent) 16%, var(--theme-background));
+  border-color: color-mix(in oklab, var(--theme-accent) 46%, transparent);
+  position: relative;
+}
+.vision-cam[aria-pressed='true']::after,
+.vision-screen[aria-pressed='true']::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--theme-red);
+  box-shadow: 0 0 0 1.5px var(--theme-background);
+}
+.vision-screen.shielded,
+.vision-screen.shielded[aria-pressed='true'] {
+  color: var(--red);
+  background: color-mix(in oklab, var(--theme-orange) 14%, var(--theme-background));
+  border-color: color-mix(in oklab, var(--theme-orange) 46%, transparent);
+}
+.vision-screen.shielded::after {
+  background: var(--theme-orange);
+}
+
+/* Console voice orb companion controls */
+.voice-switch .vision-cam,
+.voice-switch .vision-screen {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  border-radius: 50%;
+  width: 39px;
+  height: 39px;
+  background: var(--theme-background);
+  border: 1px solid color-mix(in oklab, color-mix(in oklab, var(--theme-accent) 53%, color-mix(in oklab, var(--theme-foreground) 85%, var(--theme-background))) 15.7%, transparent);
+  color: var(--ink);
+}
+.voice-switch .vision-cam {
+  right: calc(100% + 22px);
+}
+.voice-switch .vision-screen {
+  right: calc(100% + 69px);
+}
+.voice-switch .vision-cam:hover,
+.voice-switch .vision-screen:hover {
+  background: color-mix(in oklab, var(--theme-accent) 9%, var(--theme-background));
+}
+.voice-switch .vision-cam[aria-pressed='true'],
+.voice-switch .vision-screen[aria-pressed='true'] {
+  color: var(--accent);
+  background: color-mix(in oklab, var(--theme-accent) 14%, var(--theme-background));
+  border-color: color-mix(in oklab, var(--theme-accent) 48%, transparent);
+}
+.voice-switch .vision-screen.shielded[aria-pressed='true'] {
+  color: var(--red);
+  background: color-mix(in oklab, var(--theme-orange) 14%, var(--theme-background));
+  border-color: color-mix(in oklab, var(--theme-orange) 48%, transparent);
+}
+
+/* Console live vision badge */
+.console-vision-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 540;
+  color: var(--ink);
+  background: color-mix(in oklab, var(--theme-background) 88%, var(--theme-accent) 12%);
+  border: 1px solid color-mix(in oklab, var(--theme-accent) 32%, transparent);
+  box-shadow: 0 2px 10px color-mix(in oklab, var(--theme-shadow) 8%, transparent);
+  position: absolute;
+  top: calc(100% + 52px);
+  white-space: nowrap;
+}
+#session[data-view='voice'] .console-vision-pill {
+  position: static;
+  margin-top: 2px;
+}
+.console-vision-pill.shielded {
+  color: var(--red);
+  border-color: color-mix(in oklab, var(--theme-orange) 42%, transparent);
+  background: color-mix(in oklab, var(--theme-background) 88%, var(--theme-orange) 12%);
+}
+.console-vision-pill .console-vision-icon .ico {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+.console-vision-pill .vision-pip-off {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: var(--muted);
+}
+.console-vision-pill .vision-pip-off:hover {
+  color: var(--ink);
+  background: color-mix(in oklab, var(--theme-foreground) 10%, transparent);
+}
+.console-vision-pill .vision-pip-off .ico {
+  width: 11px;
+  height: 11px;
+}
+
+/* Compact widget pill vision buttons */
+.compact .vision-cam,
+.compact .vision-screen {
+  display: none;
+}
+body.live[data-status='idle'] .compact .widget-strip .vision-cam:not([hidden]),
+body.live[data-status='idle'] .compact .widget-strip .vision-screen:not([hidden]) {
+  display: inline-flex;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+}
+body.live[data-status='idle'] .compact .widget-strip .vision-cam .ico,
+body.live[data-status='idle'] .compact .widget-strip .vision-screen .ico {
+  width: 14px;
+  height: 14px;
+}
+
+/* Widget Live Vision PiP preview card */
+.vision-pip {
+  position: relative;
+  margin: 4px 10px 0;
+  border-radius: 13px;
+  overflow: hidden;
+  border: 1px solid color-mix(in oklab, var(--theme-accent) 28%, transparent);
+  background: color-mix(in oklab, var(--theme-shadow) 88%, var(--theme-background));
+  color: var(--ink);
+  flex: none;
+  box-shadow: 0 6px 20px color-mix(in oklab, var(--theme-shadow) 22%, transparent);
+}
+.instrument.compact .vision-pip,
+.instrument.resting .vision-pip,
+.instrument.pebble .vision-pip,
+.instrument.bar .vision-pip {
+  display: none;
+}
+.instrument.sheet.expanded .vision-pip {
+  order: 1;
+}
+.vision-stage {
+  position: relative;
+  width: 100%;
+  height: 112px;
+  background: radial-gradient(
+    ellipse at 50% 25%,
+    color-mix(in oklab, var(--theme-accent) 22%, color-mix(in oklab, var(--theme-shadow) 86%, var(--theme-background))) 0%,
+    color-mix(in oklab, var(--theme-shadow) 92%, var(--theme-background)) 100%
+  );
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.vision-screen-img,
+.vision-cam-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.vision-screen-img {
+  object-fit: contain;
+  background: color-mix(in oklab, var(--theme-shadow) 95%, var(--theme-background));
+}
+.vision-pip.dual .vision-cam-video {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  width: 72px;
+  height: 44px;
+  border-radius: 7px;
+  border: 1.5px solid color-mix(in oklab, var(--theme-background) 82%, transparent);
+  box-shadow: 0 4px 12px color-mix(in oklab, var(--theme-shadow) 50%, transparent);
+  z-index: 2;
+}
+.vision-shield-layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 10px 14px;
+  text-align: center;
+  background: linear-gradient(
+    155deg,
+    color-mix(in oklab, var(--theme-background) 94%, var(--theme-orange) 6%),
+    color-mix(in oklab, var(--theme-background) 98%, var(--theme-foreground) 2%)
+  );
+  color: var(--ink);
+}
+.vision-shield-layer .ico {
+  width: 24px;
+  height: 24px;
+  color: var(--red);
+}
+.vision-shield-layer strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.vision-shield-layer small {
+  font-size: 11px;
+  color: var(--muted);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vision-shield-chip {
+  position: absolute;
+  top: 7px;
+  left: 8px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 580;
+  background: color-mix(in oklab, var(--theme-background) 86%, transparent);
+  border: 1px solid color-mix(in oklab, var(--theme-orange) 55%, transparent);
+  color: var(--red);
+  backdrop-filter: blur(8px);
+}
+.vision-shield-chip .ico {
+  width: 12px;
+  height: 12px;
+  color: var(--red);
+}
+.vision-pip-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px 5px 10px;
+  background: color-mix(in oklab, var(--theme-background) 92%, var(--theme-foreground) 8%);
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+  font-weight: 530;
+}
+.vision-pip-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.vision-pip.shielded {
+  border-color: color-mix(in oklab, var(--theme-orange) 52%, transparent);
+}
+.vision-pip .vision-pip-off {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  color: var(--muted);
+}
+.vision-pip .vision-pip-off:hover {
+  background: color-mix(in oklab, var(--theme-foreground) 12%, transparent);
+  color: var(--ink);
+}
+.vision-pip .vision-pip-off .ico {
+  width: 12px;
+  height: 12px;
+}
+
+/* Pulsing active-recording dot */
+.vision-live-dot,
+.overlay-vision-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--theme-red);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--theme-red) 24%, transparent);
+  animation: vision-dot-pulse 1.6s ease-in-out infinite;
+}
+.shielded .vision-live-dot,
+.overlay-vision-pill.shielded .overlay-vision-dot {
+  background: var(--theme-orange);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--theme-orange) 26%, transparent);
+}
+@keyframes vision-dot-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.52; transform: scale(0.86); }
+}
+
+/* Voice chooser proactive video switch */
+.chooser-proactive {
+  margin: 4px 0 12px;
+  padding: 2px 12px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in oklab, var(--theme-accent) 4%, var(--theme-background));
+}
+.chooser-proactive .switch-row {
+  border-top: 0;
+  padding-top: 8px;
+}
+
+/* ==========================================================================
+   Skydive Full-Display Overlay (Annotations, Live Vision Edge Pill, Takeover)
+   ========================================================================== */
+
+.skydive-svg {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 4;
+}
+.skydive-labels {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 5;
+}
+.skydive-item {
+  opacity: 1;
+  transition: opacity 0.34s var(--ease);
+  animation: skydive-in 0.26s var(--ease) both;
+}
+.skydive-item.fading {
+  opacity: 0;
+}
+.skydive-ring-main {
+  fill: color-mix(in oklab, var(--theme-accent) 9%, transparent);
+  stroke: var(--theme-accent);
+  stroke-width: 3;
+}
+.skydive-ring-halo {
+  fill: none;
+  stroke: var(--theme-cyan);
+  stroke-width: 1.5;
+  stroke-dasharray: 6 5;
+  opacity: 0.8;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: skydive-halo 2.2s ease-in-out infinite;
+}
+.skydive-box-fill {
+  fill: color-mix(in oklab, var(--theme-accent) 11%, transparent);
+}
+.skydive-box-stroke {
+  fill: none;
+  stroke: var(--theme-accent);
+  stroke-width: 2.6;
+}
+.skydive-arrow-shaft,
+.skydive-arrow-head {
+  fill: none;
+  stroke: var(--theme-accent);
+  stroke-width: 3.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.skydive-dot-core {
+  fill: var(--theme-cyan);
+  stroke: var(--theme-background);
+  stroke-width: 1.5;
+}
+.skydive-dot-pulse {
+  fill: color-mix(in oklab, var(--theme-cyan) 22%, transparent);
+  stroke: var(--theme-cyan);
+  stroke-width: 1.4;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: skydive-halo 1.5s ease-out infinite;
+}
+.skydive-pill {
+  position: fixed;
+  transform: translate(-50%, -50%);
+  max-width: 280px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font: 560 12.5px/1.3 -apple-system, BlinkMacSystemFont, Geist, sans-serif;
+  color: var(--ink);
+  background: color-mix(in oklab, var(--theme-background) 92%, transparent);
+  border: 1px solid color-mix(in oklab, var(--theme-accent) 46%, transparent);
+  box-shadow:
+    0 6px 20px color-mix(in oklab, var(--theme-shadow) 22%, transparent),
+    inset 0 1px color-mix(in oklab, var(--theme-background) 60%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: opacity 0.34s var(--ease), transform 0.34s var(--ease);
+  animation: skydive-pill-in 0.24s var(--ease) both;
+}
+.skydive-pill.fading {
+  opacity: 0;
+  transform: translate(-50%, calc(-50% - 4px));
+}
+
+.overlay-vision-pill {
+  position: fixed;
+  top: 14px;
+  right: 18px;
+  z-index: 8;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font: 560 12px/1.2 -apple-system, BlinkMacSystemFont, Geist, sans-serif;
+  color: var(--ink);
+  background: color-mix(in oklab, var(--theme-background) 88%, transparent);
+  border: 1px solid color-mix(in oklab, var(--theme-accent) 34%, transparent);
+  box-shadow:
+    0 4px 18px color-mix(in oklab, var(--theme-shadow) 18%, transparent),
+    inset 0 1px color-mix(in oklab, var(--theme-background) 55%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  pointer-events: none;
+}
+.overlay-vision-pill .overlay-vision-icon .ico {
+  width: 14px;
+  height: 14px;
+  display: block;
+  color: var(--accent);
+}
+.overlay-vision-pill.shielded {
+  border-color: color-mix(in oklab, var(--theme-orange) 52%, transparent);
+  color: var(--red);
+}
+.overlay-vision-pill.shielded .overlay-vision-icon .ico {
+  color: var(--red);
+}
+
+.overlay-takeover {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-radius: 999px;
+  font: 580 13.5px/1.25 -apple-system, BlinkMacSystemFont, Geist, sans-serif;
+  color: var(--ink);
+  background: color-mix(in oklab, var(--theme-background) 94%, transparent);
+  border: 1px solid color-mix(in oklab, var(--theme-green) 48%, transparent);
+  box-shadow:
+    0 10px 30px color-mix(in oklab, var(--theme-shadow) 24%, transparent),
+    inset 0 1px color-mix(in oklab, var(--theme-background) 65%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  pointer-events: none;
+  transition: opacity 0.3s var(--ease), transform 0.3s var(--ease);
+  animation: skydive-toast-in 0.22s var(--ease) both;
+}
+.overlay-takeover .ico {
+  width: 16px;
+  height: 16px;
+  color: var(--success);
+}
+.overlay-takeover.fading {
+  opacity: 0;
+  transform: translate(-50%, -6px);
+}
+
+@keyframes skydive-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes skydive-halo {
+  0%, 100% { transform: scale(0.96); opacity: 0.78; }
+  50% { transform: scale(1.08); opacity: 0.28; }
+}
+@keyframes skydive-pill-in {
+  from { opacity: 0; transform: translate(-50%, calc(-50% + 5px)) scale(0.96); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+@keyframes skydive-toast-in {
+  from { opacity: 0; transform: translate(-50%, -8px) scale(0.96); }
+  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .vision-live-dot,
+  .overlay-vision-dot,
+  .skydive-item,
+  .skydive-ring-halo,
+  .skydive-dot-pulse,
+  .skydive-pill,
+  .overlay-takeover {
+    animation: none !important;
+  }
+}

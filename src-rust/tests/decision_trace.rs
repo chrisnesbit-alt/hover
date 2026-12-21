@@ -208,6 +208,7 @@ impl DesktopDriver for Desk {
             monitor: true,
             monitor_allowed: true,
             microphone: false,
+            camera: false,
         }
     }
     fn permissions_page(&self, _: &str) -> Result<()> {

@@ -26,7 +26,11 @@ fn configuration(voice: &str) -> Value {
                 .unwrap()
                 .values_mut()
             {
-                prop["type"] = json!("string")
+                let kind = prop["type"]
+                    .as_str()
+                    .unwrap_or("STRING")
+                    .to_ascii_lowercase();
+                prop["type"] = json!(kind);
             }
             tool
         })
@@ -171,6 +175,11 @@ mod tests {
             assert_eq!(tool["parameters"]["type"], "object");
             assert!(!name.starts_with("control_"));
             assert_ne!(name, "approve");
+            if name == "point_on_screen" {
+                assert_eq!(tool["parameters"]["properties"]["x"]["type"], "number");
+                assert_eq!(tool["parameters"]["properties"]["y"]["type"], "number");
+                assert_eq!(tool["parameters"]["properties"]["style"]["type"], "string");
+            }
         }
     }
 }

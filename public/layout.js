@@ -52,6 +52,7 @@ export const voices = {
   text: 'Text only',
 }
 export const googleVoice = (service) => ['gemini', 'duplex', 'gemini4'].includes(service)
+export const visionVoice = (service) => googleVoice(service)
 export const modes = { drive: 'Safety', yolo: 'YOLO' }
 // Preserve historical activity and saved preview-only profiles without
 // silently turning a non-driving session into one that controls input.
@@ -90,6 +91,31 @@ const mode = `<div class="modes" role="group" aria-label="Control mode">${Object
 const stop = `<button hidden type="button" class="stop" data-action="stop" title="Stop immediately. Press Escape twice." aria-label="Stop Esc ×2">${icon('stop-circle')}Stop <kbd>Esc ×2</kbd></button>`
 const mic = button('mic', 'microphone', 'Start voice', 'mic')
 const mute = `<button type="button" class="icon-button mute" data-action="mute" aria-label="Mute microphone" title="Mute microphone" hidden>${icon('microphone')}</button>`
+const visionCam = `<button type="button" class="icon-button vision-cam" data-action="vision-camera" aria-label="Share camera" title="Share camera" aria-pressed="false" hidden>${icon('video-camera-slash')}</button>`
+const visionScreen = `<button type="button" class="icon-button vision-screen" data-action="vision-screen" aria-label="Share live screen" title="Share live screen" aria-pressed="false" hidden>${icon('monitor-play')}</button>`
+const visionPip = `<div id="vision-pip" class="vision-pip" hidden>
+  <div class="vision-stage">
+    <img id="vision-screen-img" class="vision-screen-img" alt="Live screen preview" hidden>
+    <video id="vision-cam-video" class="vision-cam-video" autoplay muted playsinline hidden></video>
+    <div id="vision-shield-layer" class="vision-shield-layer" hidden>
+      ${icon('shield-check')}
+      <strong id="vision-shield-title">Shielded</strong>
+      <small id="vision-shield-reason">Private window hidden</small>
+    </div>
+    <div id="vision-shield-chip" class="vision-shield-chip" hidden>${icon('shield-check')}<span>Screen shielded</span></div>
+  </div>
+  <div class="vision-pip-bar">
+    <span class="vision-live-dot" aria-hidden="true"></span>
+    <span id="vision-pip-label" class="vision-pip-label">Live Vision</span>
+    <button type="button" class="vision-pip-off" data-action="vision-stop" title="Stop sharing video" aria-label="Stop sharing video">${icon('x')}</button>
+  </div>
+</div>`
+const consoleVisionBadge = `<div id="console-vision-pill" class="console-vision-pill" hidden>
+  <span class="vision-live-dot" aria-hidden="true"></span>
+  <span class="console-vision-icon">${icon('video-camera')}</span>
+  <span id="console-vision-label">Live Vision</span>
+  <button type="button" class="vision-pip-off" data-action="vision-stop" title="Stop sharing video" aria-label="Stop sharing video">${icon('x')}</button>
+</div>`
 const status = `<span class="led" aria-hidden="true"></span><span class="status" role="status">Ready</span>`
 const voiceTime = `<span role="timer" class="call-time" hidden aria-label="Call duration"></span>`
 const wave = `<canvas class="wave" aria-hidden="true"></canvas>`
@@ -135,6 +161,7 @@ export function widget() {
     <div><button type="button" data-action="start-yolo">Use YOLO</button><button type="button" data-action="keep-drive">Use Safety</button></div>
   </div>
   <div id="widget-banner" class="widget-banner" hidden></div>
+  ${visionPip}
   <div id="widget-drawer" class="widget-drawer" hidden>
     ${chatToolbar}
     <div id="widget-feed" class="widget-feed" role="log" aria-live="polite" aria-label="Conversation and actions" tabindex="0"></div>
@@ -154,7 +181,7 @@ export function widget() {
     <div class="mini-status"><span class="live-service" hidden></span>${status}${voiceTime}<button class="summary-open" data-grab type="button" data-action="show-conversation" aria-label="Show conversation"></button></div>
     ${chatModel}
     ${wave}<div class="compact-timing" hidden></div><button class="latency panel-only" type="button" title="View timing for this step" disabled><span>Ready</span><span class="segments" hidden></span></button>
-    ${mute + button('toggle-feed', 'chat-circle-text', 'Toggle conversation and actions', 'panel-only feed-toggle') + button('desktop-access', 'monitor', 'Desktop setup', 'panel-only widget-access') + button('connections', 'plugs-connected', 'Connections', 'panel-only widget-connections') + button('minimize', 'caret-down', 'Minimize controls', 'panel-only') + button('hide', 'x', 'Hide controls', 'panel-only')}
+    ${mute + visionCam + visionScreen + button('toggle-feed', 'chat-circle-text', 'Toggle conversation and actions', 'panel-only feed-toggle') + button('desktop-access', 'monitor', 'Desktop setup', 'panel-only widget-access') + button('connections', 'plugs-connected', 'Connections', 'panel-only widget-connections') + button('minimize', 'caret-down', 'Minimize controls', 'panel-only') + button('hide', 'x', 'Hide controls', 'panel-only')}
     ${resume}${stop}
     ${button('mic', 'phone-disconnect', 'End voice session', 'mini-only mini-end')}
     ${button('compose', 'plus', 'New request', 'mini-only new-request')}
@@ -164,7 +191,20 @@ export function widget() {
 </div>`
 }
 export function overlay() {
-  return `<h1 class="screen-reader">Current target</h1><div class="reticle"><i></i><i></i><i></i><i></i><span></span></div><div class="label" hidden></div>`
+  return `<h1 class="screen-reader">Current target</h1>
+  <div class="reticle" hidden><i></i><i></i><i></i><i></i><span></span></div>
+  <div class="label" hidden></div>
+  <svg id="skydive-svg" class="skydive-svg" aria-hidden="true"></svg>
+  <div id="skydive-labels" class="skydive-labels" aria-hidden="true"></div>
+  <div id="overlay-vision-pill" class="overlay-vision-pill" hidden>
+    <span class="overlay-vision-dot" aria-hidden="true"></span>
+    <span id="overlay-vision-icon" class="overlay-vision-icon">${icon('video-camera')}</span>
+    <span id="overlay-vision-text">Live Vision</span>
+  </div>
+  <div id="overlay-takeover" class="overlay-takeover" role="status" hidden>
+    ${icon('shield-check')}
+    <span id="overlay-takeover-text">You're in control</span>
+  </div>`
 }
 export function confirm() {
   return `<section class="confirm-card" role="alertdialog" aria-labelledby="action-title" aria-describedby="review-context reason risk-score">
@@ -225,7 +265,8 @@ function session() {
     </div>
     <div class="sound">${wave}
       <div class="voice-channel voice-input"><span>${icon('microphone')}Mic input</span><canvas class="input-wave" aria-hidden="true"></canvas></div>
-      <div class="voice-switch"><div class="talk">${mic}${mute}</div>
+      <div class="voice-switch"><div class="talk">${mic}${mute}${visionCam}${visionScreen}</div>
+        ${consoleVisionBadge}
         ${voiceMenu}<span class="billing" hidden>Billed even on mute</span></div>
       <div class="voice-channel voice-output"><span>${icon('speaker-high')}Hover output</span><canvas class="output-wave" aria-hidden="true"></canvas></div>
     </div>
@@ -358,6 +399,9 @@ function voiceChooser() {
       </form>
       <p id="output-voice-status" class="hint" role="status"></p>
     </section>
+    <div id="chooser-proactive" class="chooser-proactive" hidden>
+      ${sw('chooser_proactive_video', 'Proactive video', 'Speak up automatically when live camera or screen changes.')}
+    </div>
     <div class="voice-list">${Object.entries(voices)
       .map(
         ([id, name]) =>
