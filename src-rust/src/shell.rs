@@ -191,11 +191,63 @@ impl OverlayState {
     }
 }
 
+#[derive(Default)]
+struct VoiceTranscriptBuffer {
+    session_id: String,
+    role: String,
+    text: String,
+}
+impl VoiceTranscriptBuffer {
+    fn take(&mut self) -> Option<(String, String, String)> {
+        if self.text.trim().is_empty() {
+            self.session_id.clear();
+            self.role.clear();
+            self.text.clear();
+            return None;
+        }
+        let session_id = std::mem::take(&mut self.session_id);
+        let role = std::mem::take(&mut self.role);
+        let text = std::mem::take(&mut self.text);
+        Some((session_id, role, text))
+    }
+    fn push(&mut self, session_id: &str, role: &str, chunk: &str) -> Option<(String, String, String)> {
+        let flushed = if !self.text.is_empty()
+            && (self.session_id != session_id || self.role != role)
+        {
+            self.take()
+        } else {
+            None
+        };
+        if self.text.is_empty() {
+            self.session_id = session_id.to_owned();
+            self.role = role.to_owned();
+        }
+        if self.text.len() < 4000 {
+            let remaining = 4000 - self.text.len();
+            if chunk.len() <= remaining {
+                self.text.push_str(chunk);
+            } else {
+                let mut end = remaining;
+                while end > 0 && !chunk.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.text.push_str(&chunk[..end]);
+            }
+        }
+        flushed
+    }
+}
+
+fn should_notify_voice_diag(kind: &str, pre_ipc: Option<bool>) -> bool {
+    kind == "function_call_dropped" || (kind == "function_call_error" && pre_ipc != Some(false))
+}
+
 struct Desktop {
     place: Mutex<WidgetPlace>,
     rt: Arc<Runtime>,
     voice: Voice,
     voice_workspace_widget: Mutex<Option<bool>>,
+    voice_transcript_buf: Mutex<VoiceTranscriptBuffer>,
     overlay: Mutex<OverlayState>,
     connections: Connections,
     link: tokio::sync::Mutex<Option<bridge::Server>>,
@@ -768,7 +820,108 @@ fn source_display_picker(app: &AppHandle, nonce: Option<&str>, reference: u32) {
     });
 }
 
+fn flush_voice_transcript(shell: &Desktop, interrupted: bool) {
+    let flushed = shell
+        .voice_transcript_buf
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some((session_id, role, text)) = flushed {
+        let redactor = shell.rt.secrets().redactor;
+        let service = shell.rt.preferences().voice;
+        shell.rt.store.log_voice(
+            &redactor,
+            &session_id,
+            &role,
+            "transcript",
+            &text,
+            json!({
+                "service": service,
+                "interrupted": interrupted,
+            }),
+        );
+    }
+}
+
+fn persist_voice_event(app: &AppHandle, kind: &str, payload: &Value) {
+    match kind {
+        "voice_state" if payload["active"] == false => {
+            if let Some(shell) = app.try_state::<Desktop>() {
+                flush_voice_transcript(&shell, false);
+            }
+        }
+        "halt" if payload["end_voice"] != false => {
+            if let Some(shell) = app.try_state::<Desktop>() {
+                flush_voice_transcript(&shell, false);
+            }
+        }
+        "voice" => match payload["type"].as_str() {
+            Some("text") => {
+                let Some(shell) = app.try_state::<Desktop>() else {
+                    return;
+                };
+                let text = payload["text"].as_str().unwrap_or("");
+                if text.is_empty() {
+                    return;
+                }
+                let session_id = payload["id"].as_str().unwrap_or("");
+                let role = if payload["role"] == "user" {
+                    "user"
+                } else {
+                    "agent"
+                };
+                let segment = payload["segmentId"].as_str().filter(|s| s.len() <= 180);
+                let final_flag = payload.get("final").and_then(Value::as_bool);
+                if final_flag == Some(true) {
+                    flush_voice_transcript(&shell, false);
+                    if !text.trim().is_empty() {
+                        let redactor = shell.rt.secrets().redactor;
+                        let service = shell.rt.preferences().voice;
+                        shell.rt.store.log_voice(
+                            &redactor,
+                            session_id,
+                            role,
+                            "transcript",
+                            text,
+                            json!({
+                                "segmentId": segment,
+                                "service": service,
+                            }),
+                        );
+                    }
+                } else if final_flag.is_none() && segment.is_none() {
+                    let flushed = shell
+                        .voice_transcript_buf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(session_id, role, text);
+                    if let Some((prev_session, prev_role, prev_text)) = flushed {
+                        let redactor = shell.rt.secrets().redactor;
+                        let service = shell.rt.preferences().voice;
+                        shell.rt.store.log_voice(
+                            &redactor,
+                            &prev_session,
+                            &prev_role,
+                            "transcript",
+                            &prev_text,
+                            json!({ "service": service }),
+                        );
+                    }
+                }
+            }
+            Some("turn" | "interrupt") => {
+                if let Some(shell) = app.try_state::<Desktop>() {
+                    flush_voice_transcript(&shell, payload["type"] == "interrupt");
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
 fn display_event(app: &AppHandle, kind: &str, payload: Value) {
+    persist_voice_event(app, kind, &payload);
     match kind {
         #[cfg(target_os = "macos")]
         "source_display_picker" => {
@@ -1664,27 +1817,107 @@ impl Desktop {
                 }
             }
             "voice_transcript" if label == "widget" => {
-                if self.voice.current(arg(&data, "id")?)
+                let id = arg(&data, "id")?;
+                if self.voice.current(id)
                     && matches!(rt.preferences().voice, Speech::Fish | Speech::Duplex)
                 {
-                    let text = rt
-                        .secrets()
-                        .redactor
+                    let redactor = rt.secrets().redactor;
+                    let text = redactor
                         .display(&crate::model::short(arg(&data, "text")?, 4000));
-                    if data["role"] == "user"
-                        && data["final"] == true
+                    let role = if data["role"] == "user" {
+                        "user"
+                    } else {
+                        "agent"
+                    };
+                    let is_final = data["final"] != false;
+                    let segment = data["segmentId"].as_str().filter(|s| s.len() <= 180);
+                    if role == "user"
+                        && is_final
                         && rt.preferences().voice == Speech::Fish
                     {
                         request_fish_voice(app, &data["id"], &json!(&text), None);
+                    }
+                    if is_final && !text.trim().is_empty() {
+                        rt.store.log_voice(
+                            &redactor,
+                            id,
+                            role,
+                            "transcript",
+                            &text,
+                            json!({
+                                "segmentId": segment,
+                                "service": rt.preferences().voice,
+                            }),
+                        );
                     }
                     send(
                         app,
                         "console",
                         "voice",
-                        &json!({"type":"text","id":data["id"],"role":if data["role"]=="user"{"user"}else{"agent"},"text":text,
-                        "segmentId":data["segmentId"].as_str().filter(|s| s.len()<=180),
-                        "final":data["final"]!=false}),
+                        &json!({"type":"text","id":data["id"],"role":role,"text":text,
+                        "segmentId":segment,
+                        "final":is_final}),
                     );
+                }
+            }
+            "voice_diag" if label == "widget" => {
+                let id = data["id"].as_str().unwrap_or("");
+                if !id.is_empty() && self.voice.current(id) {
+                    let raw_kind = crate::model::short(
+                        data["kind"].as_str().unwrap_or("diag").trim(),
+                        64,
+                    );
+                    let kind_str = match raw_kind.as_str() {
+                        "function_call_received"
+                        | "function_call_dropped"
+                        | "function_call_error"
+                        | "server_error"
+                        | "event_dropped" => raw_kind.as_str(),
+                        _ => "diag",
+                    };
+                    let redactor = rt.secrets().redactor;
+                    let name =
+                        crate::model::short(data["name"].as_str().unwrap_or("").trim(), 80);
+                    let call_id =
+                        crate::model::short(data["callId"].as_str().unwrap_or("").trim(), 160);
+                    let detail = redactor.display(&crate::model::short(
+                        data["detail"].as_str().unwrap_or("").trim(),
+                        500,
+                    ));
+                    let pre_ipc = data["preIpc"].as_bool();
+                    let summary = if !detail.is_empty() {
+                        detail.clone()
+                    } else if !name.is_empty() {
+                        name.clone()
+                    } else {
+                        kind_str.to_owned()
+                    };
+                    rt.store.log_voice(
+                        &redactor,
+                        id,
+                        "diag",
+                        kind_str,
+                        &summary,
+                        json!({
+                            "name": name,
+                            "callId": call_id,
+                            "preIpc": pre_ipc,
+                            "service": rt.preferences().voice,
+                        }),
+                    );
+                    if should_notify_voice_diag(kind_str, pre_ipc) {
+                        let label_name = if name.is_empty() {
+                            "Voice tool"
+                        } else {
+                            name.as_str()
+                        };
+                        let msg = if detail.is_empty() {
+                            format!("{label_name} could not run on this call.")
+                        } else {
+                            format!("{label_name} could not run: {detail}")
+                        };
+                        rt.event("notice", json!({"message": msg, "error": true}));
+                    }
                 }
             }
             "voice_toggle" if label == "console" => {
@@ -1868,6 +2101,11 @@ impl Desktop {
             _ if label != "console" => bail!("Open the console for this control"),
             "ui_ack" => rt.ui.ack(arg(&data, "reqId")?, data["acked"] == true)?,
             "history" => return Ok(json!(rt.store.history()?)),
+            "voice_history" => {
+                let limit = data["limit"].as_u64().unwrap_or(120).clamp(1, 500) as usize;
+                return Ok(json!(rt.store.voice_history(limit)?));
+            }
+            "clear_voice_history" => rt.store.clear_voice_history()?,
             "clear" => rt.store.clear_journal()?,
             "prefs" | "key" | "local_key" | "reload_keys" | "auth_status" | "login"
             | "login_state" | "login_control" | "setup_guide" | "list_models" | "test_provider" => {
@@ -2283,6 +2521,7 @@ fn startup(app: &AppHandle) -> Result<()> {
         setup: Default::default(),
         fish_voice_change: Default::default(),
         voice_workspace_widget: Default::default(),
+        voice_transcript_buf: Default::default(),
         overlay: Default::default(),
     });
     // Apply the interactive default before any webview reads its first snapshot.
@@ -2797,5 +3036,40 @@ mod profile_tests {
             "Camera"
         );
         assert!(super::permission_privacy_section("bogus").is_err());
+    }
+
+    #[test]
+    fn voice_transcript_buffer_merges_streaming_chunks_and_flushes_on_speaker_switch() {
+        let mut buf = super::VoiceTranscriptBuffer::default();
+        assert_eq!(buf.push("s1", "user", "Close "), None);
+        assert_eq!(buf.push("s1", "user", "System Settings"), None);
+        let flushed = buf.push("s1", "agent", "Closing it now.");
+        assert_eq!(
+            flushed,
+            Some((
+                "s1".to_string(),
+                "user".to_string(),
+                "Close System Settings".to_string()
+            ))
+        );
+        assert_eq!(
+            buf.take(),
+            Some((
+                "s1".to_string(),
+                "agent".to_string(),
+                "Closing it now.".to_string()
+            ))
+        );
+        assert_eq!(buf.take(), None);
+    }
+
+    #[test]
+    fn voice_diag_notifies_only_for_dropped_or_pre_ipc_tool_failures() {
+        assert!(super::should_notify_voice_diag("function_call_dropped", None));
+        assert!(super::should_notify_voice_diag("function_call_error", Some(true)));
+        assert!(super::should_notify_voice_diag("function_call_error", None));
+        assert!(!super::should_notify_voice_diag("function_call_error", Some(false)));
+        assert!(!super::should_notify_voice_diag("function_call_received", None));
+        assert!(!super::should_notify_voice_diag("server_error", None));
     }
 }

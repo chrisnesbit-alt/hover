@@ -2089,7 +2089,10 @@ async function init() {
       if (chats) $('#chat-picker').value = String(chats.active)
     }
   })
-  if (main) protect(null, ui.history)
+  if (main) {
+    protect(null, ui.history)
+    protect(null, () => ui.restoreVoiceHistory(voiceSession))
+  }
   else {
     // A slow or damaged history database must not block the microphone or composer.
     void protect(null, restoreFeed)

@@ -82,6 +82,27 @@ impl Capture {
         Ok(json!({"event_type":"input.audio.append","data":STANDARD.encode(pcm)}))
     }
 }
+fn normalize_function_args(frame: &Value) -> Value {
+    let raw = frame
+        .get("arguments")
+        .filter(|v| !v.is_null())
+        .or_else(|| frame.get("args").filter(|v| !v.is_null()));
+    match raw {
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                json!({})
+            } else if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+                Value::Object(map)
+            } else {
+                Value::String(text.clone())
+            }
+        }
+        Some(other) => other.clone(),
+        None => json!({}),
+    }
+}
 pub(super) struct Pipe {
     capture: Mutex<Capture>,
     waiting: Mutex<HashMap<String, String>>,
@@ -170,6 +191,7 @@ impl Pipe {
             "function_call" => {
                 let key = frame["call_id"]
                     .as_str()
+                    .or_else(|| frame["id"].as_str())
                     .filter(|s| !s.is_empty() && s.len() <= 160)
                     .context("Invalid tool id")?;
                 let name = frame["name"]
@@ -185,7 +207,8 @@ impl Pipe {
                 }
                 ensure!(pending.len() < 32, "Too many pending voice tools");
                 pending.insert(key.to_string(), name.to_string());
-                json!({"event_type":kind,"call_id":key,"name":name,"arguments":frame["arguments"]})
+                let arguments = normalize_function_args(frame);
+                json!({"event_type":kind,"call_id":key,"name":name,"arguments":arguments})
             }
             _ => return Ok(None),
         }))
@@ -488,6 +511,35 @@ mod tests {
         let mut unsafe_call = offered;
         unsafe_call["name"] = json!("approve");
         assert!(pipe.public_event(&unsafe_call).is_err());
+
+        // Accept `args` alias, `id` fallback, and JSON-stringified object arguments.
+        let via_args = json!({
+            "event_type": "function_call",
+            "name": "run_desktop_task",
+            "id": "call-args",
+            "args": {"goal": "Close System Settings"}
+        });
+        let normalized = pipe.public_event(&via_args).unwrap().unwrap();
+        assert_eq!(normalized["call_id"], "call-args");
+        assert_eq!(normalized["arguments"], json!({"goal": "Close System Settings"}));
+
+        let via_json_str = json!({
+            "event_type": "function_call",
+            "name": "run_desktop_task",
+            "call_id": "call-str",
+            "arguments": "{\"goal\":\"Quit Notes\"}"
+        });
+        let parsed = pipe.public_event(&via_json_str).unwrap().unwrap();
+        assert_eq!(parsed["arguments"], json!({"goal": "Quit Notes"}));
+
+        let via_args_str = json!({
+            "event_type": "function_call",
+            "name": "save_memory",
+            "call_id": "call-args-str",
+            "args": "{\"fact\":\"tea\"}"
+        });
+        let parsed_args = pipe.public_event(&via_args_str).unwrap().unwrap();
+        assert_eq!(parsed_args["arguments"], json!({"fact": "tea"}));
     }
     #[test]
     fn duplex_video_validates_jpeg_and_enforces_1fps_rate_and_size_cap() {

@@ -152,7 +152,12 @@ function rig(t, send = async () => ({ sdp: 'answer' })) {
 }
 test('Duplex replies on inbound events channel, honors mute and never issues a text/audio command over data', async (t) => {
   const operations = []
+  const diags = []
   const { peer, pcs, mic } = rig(t, async (op, data) => {
+    if (op === 'voice_diag') {
+      diags.push(data)
+      return { ok: true }
+    }
     operations.push(op)
     if (op === 'voice_tool') {
       assert.equal(data.name, 'save_memory')
@@ -173,6 +178,16 @@ test('Duplex replies on inbound events channel, honors mute and never issues a t
   assert.equal(remote.output[1].result.saved, true)
   assert.equal(remote.output[2].is_error, true)
   assert.deepEqual(operations, ['voice_offer', 'voice_tool'])
+  assert.deepEqual(
+    diags.map((d) => [d.kind, d.name, d.callId, d.preIpc]),
+    [
+      ['function_call_received', 'save_memory', 'a', false],
+      ['function_call_error', 'save_memory', 'a', true],
+      ['function_call_received', 'save_memory', 'b', false],
+      ['function_call_received', 'approve', 'blocked', false],
+      ['function_call_error', 'approve', 'blocked', true],
+    ],
+  )
   await peer.end()
   assert(!mic.enabled && pcs[0].closed && peer.acknowledged)
   assert.deepEqual(local.output, [])
@@ -214,9 +229,11 @@ test('Stop preempts pending tools and stale results cannot replay after cancella
   const { peer, pcs } = rig(t, async (op, obj) =>
     op === 'voice_offer'
       ? { sdp: 'answer' }
-      : obj.name === 'pause_or_stop_agent'
-        ? { stopped: true }
-        : pending.promise,
+      : op === 'voice_diag'
+        ? { ok: true }
+        : obj.name === 'pause_or_stop_agent'
+          ? { stopped: true }
+          : pending.promise,
   )
   await peer.attach()
   peer.setMuted(false)
@@ -338,4 +355,79 @@ test('Streaming audio schedules a shallow lead, drops surplus silence and clears
   assert.equal(player.samples, 0)
   assert.equal(player.until, 0)
   assert.equal(player.playing.size, 0)
+})
+test('Duplex accepts args/id fallbacks, parses JSON-stringified arguments and reports diagnostics on errors and drops', async (t) => {
+  const toolCalls = []
+  const diags = []
+  const { peer, pcs, received } = rig(t, async (op, data) => {
+    if (op === 'voice_offer') return { sdp: 'answer' }
+    if (op === 'voice_diag') {
+      diags.push(data)
+      return { ok: true }
+    }
+    if (op === 'voice_tool') {
+      toolCalls.push(data)
+      if (data.callId === 'ipc-fail') throw Error('Desktop interlock busy')
+      return { ok: true, goal: data.args.goal }
+    }
+    return {}
+  })
+  await peer.attach()
+  peer.setMuted(false)
+  const { remote } = pcs[0]
+
+  // 1. `id` + `args` object fallback
+  await peer.invoke({ name: 'run_desktop_task', id: 'c1', args: { goal: 'Close System Settings' } })
+  // 2. JSON-stringified `arguments`
+  await peer.invoke({
+    name: 'run_desktop_task',
+    call_id: 'c2',
+    arguments: JSON.stringify({ goal: 'Quit Safari' }),
+  })
+  // 3. JSON-stringified `args`
+  await peer.invoke({
+    name: 'save_memory',
+    id: 'c3',
+    args: JSON.stringify({ fact: 'likes tea' }),
+  })
+  // 4. Malformed JSON string arguments -> pre-IPC error + function_result error
+  await peer.invoke({ name: 'run_desktop_task', call_id: 'bad-json', arguments: '{not-json' })
+  // 5. Missing call_id/name -> dropped with diagnostic
+  await peer.invoke({ name: 'run_desktop_task' })
+  // 6. IPC error -> function_call_error with preIpc: false
+  await peer.invoke({ name: 'run_desktop_task', call_id: 'ipc-fail', arguments: { goal: 'Click' } })
+  // 7. Malformed JSON on DataChannel -> event_dropped
+  remote.onmessage({ data: '{broken' })
+  // 8. Server error frame -> server_error diagnostic + fail
+  remote.incoming({ event_type: 'error', error: { message: 'quota exhausted' } })
+
+  assert.deepEqual(
+    toolCalls.map((c) => [c.callId, c.name, c.args]),
+    [
+      ['c1', 'run_desktop_task', { goal: 'Close System Settings' }],
+      ['c2', 'run_desktop_task', { goal: 'Quit Safari' }],
+      ['c3', 'save_memory', { fact: 'likes tea' }],
+      ['ipc-fail', 'run_desktop_task', { goal: 'Click' }],
+    ],
+  )
+  assert.equal(remote.output[0].call_id, 'c1')
+  assert.equal(remote.output[0].is_error, false)
+  assert.equal(remote.output[1].call_id, 'c2')
+  assert.equal(remote.output[1].is_error, false)
+  assert.equal(remote.output[2].call_id, 'c3')
+  assert.equal(remote.output[2].is_error, false)
+  assert.equal(remote.output[3].call_id, 'bad-json')
+  assert.equal(remote.output[3].is_error, true)
+  assert.match(remote.output[3].result.error, /Malformed JSON/)
+  assert.equal(remote.output[4].call_id, 'ipc-fail')
+  assert.equal(remote.output[4].is_error, true)
+  assert.equal(remote.output[4].result.error, 'Desktop interlock busy')
+
+  assert(diags.some((d) => d.kind === 'function_call_received' && d.callId === 'c1'))
+  assert(diags.some((d) => d.kind === 'function_call_error' && d.callId === 'bad-json' && d.preIpc === true))
+  assert(diags.some((d) => d.kind === 'function_call_dropped' && d.name === 'run_desktop_task' && d.preIpc === true))
+  assert(diags.some((d) => d.kind === 'function_call_error' && d.callId === 'ipc-fail' && d.preIpc === false))
+  assert(diags.some((d) => d.kind === 'event_dropped' && /Malformed JSON/.test(d.detail)))
+  assert(diags.some((d) => d.kind === 'server_error' && d.detail === 'quota exhausted'))
+  assert(received.some((e) => e.type === 'ended'))
 })

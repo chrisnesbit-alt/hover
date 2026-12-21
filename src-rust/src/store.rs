@@ -1,4 +1,4 @@
-use crate::{model::Receipt, settings::private_dir, workflow::Workflow};
+use crate::{guard::Redactor, model::Receipt, settings::private_dir, workflow::Workflow};
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -12,7 +12,8 @@ use std::{
     },
 };
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
+const VOICE_LOG_LIMIT: usize = 500;
 const EMBED_MAGIC: &[u8; 4] = b"F32\0";
 
 struct LogFile {
@@ -27,6 +28,7 @@ pub struct Store {
     dir: PathBuf,
     log_writes: AtomicU64,
     log_file: Mutex<Option<LogFile>>,
+    voice_file: Mutex<Option<LogFile>>,
     today_cache: Mutex<TodayCache>,
 }
 fn grams(s: &str) -> HashSet<[char; 3]> {
@@ -100,6 +102,33 @@ fn utc_today() -> String {
     let d = time::OffsetDateTime::now_utc().date();
     format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
 }
+fn redact_value(redactor: &Redactor, value: Value, depth: u8) -> Value {
+    if depth >= 6 {
+        return Value::Null;
+    }
+    match value {
+        Value::String(s) => Value::String(redactor.display(&crate::model::short(&s, 2000))),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .take(32)
+                .map(|item| redact_value(redactor, item, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .take(32)
+                .map(|(k, v)| {
+                    (
+                        redactor.display(&crate::model::short(&k, 120)),
+                        redact_value(redactor, v, depth + 1),
+                    )
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         private_dir(path)?;
@@ -170,7 +199,17 @@ impl Store {
                 }
             }
             tx.execute_batch("CREATE TABLE IF NOT EXISTS workflows(name TEXT PRIMARY KEY COLLATE NOCASE,payload TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS workflow_repetitions(signature TEXT PRIMARY KEY, runs INTEGER NOT NULL);")?;
+                CREATE TABLE IF NOT EXISTS workflow_repetitions(signature TEXT PRIMARY KEY, runs INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS voice_log(
+                    id INTEGER PRIMARY KEY,
+                    at TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    meta TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE INDEX IF NOT EXISTS voice_log_session ON voice_log(session_id, id);")?;
             tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
             tx.commit()?;
         }
@@ -179,6 +218,7 @@ impl Store {
             dir: path.to_owned(),
             log_writes: AtomicU64::new(0),
             log_file: Mutex::new(None),
+            voice_file: Mutex::new(None),
             today_cache: Mutex::new(None),
         })
     }
@@ -510,6 +550,135 @@ impl Store {
         }
         Ok(totals)
     }
+    pub fn log_voice(
+        &self,
+        redactor: &Redactor,
+        session_id: &str,
+        role: &str,
+        kind: &str,
+        text: &str,
+        meta: Value,
+    ) {
+        let at = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        let session_id = redactor.display(&crate::model::short(session_id.trim(), 128));
+        let role = crate::model::short(role.trim(), 32);
+        let kind = crate::model::short(kind.trim(), 64);
+        let text = redactor.display(&crate::model::short(text, 4000));
+        let meta = redact_value(redactor, meta, 0);
+        let meta_str = serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into());
+
+        let row_id = {
+            let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let inserted = (|| -> Result<i64> {
+                let tx = c.unchecked_transaction()?;
+                tx.prepare_cached(
+                    "INSERT INTO voice_log(at,session_id,role,kind,text,meta) VALUES(?1,?2,?3,?4,?5,?6)",
+                )?
+                .execute(params![&at, &session_id, &role, &kind, &text, &meta_str])?;
+                let id = tx.last_insert_rowid();
+                tx.prepare_cached(
+                    "DELETE FROM voice_log WHERE id < COALESCE((SELECT id FROM voice_log ORDER BY id DESC LIMIT 1 OFFSET ?1), 0)",
+                )?
+                .execute([(VOICE_LOG_LIMIT - 1) as i64])?;
+                tx.commit()?;
+                Ok(id)
+            })();
+            inserted.unwrap_or(0)
+        };
+
+        let entry = json!({
+            "id": row_id,
+            "at": at,
+            "session_id": session_id,
+            "role": role,
+            "kind": kind,
+            "text": text,
+            "meta": meta,
+        });
+        let Ok(line) = serde_json::to_string(&entry) else {
+            return;
+        };
+        let mut guard = self.voice_file.lock().unwrap_or_else(|e| e.into_inner());
+        let log_path = self.dir.join("voice.jsonl");
+        let needs_rotate = guard.as_ref().is_some_and(|lf| lf.bytes > 8_000_000);
+        if needs_rotate {
+            *guard = None;
+            let _ = std::fs::rename(&log_path, self.dir.join("voice-previous.jsonl"));
+        }
+        if guard.is_none() {
+            if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > 8_000_000) {
+                let _ = std::fs::rename(&log_path, self.dir.join("voice-previous.jsonl"));
+            }
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+                *guard = Some(LogFile { file, bytes });
+            }
+        }
+        if let Some(lf) = guard.as_mut() {
+            if writeln!(lf.file, "{line}").is_ok() {
+                lf.bytes += line.len() as u64 + 1;
+            }
+        }
+    }
+
+    pub fn voice_history(&self, limit: usize) -> Result<Vec<Value>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let cap = limit.min(VOICE_LOG_LIMIT) as i64;
+        let c = self.conn.lock().unwrap();
+        let mut q = c.prepare_cached(
+            "SELECT id, at, session_id, role, kind, text, meta FROM voice_log ORDER BY id DESC LIMIT ?1",
+        )?;
+        let mut list = Vec::new();
+        for row in q.query_map([cap], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })? {
+            let (id, at, session_id, role, kind, text, meta_str) = row?;
+            let meta: Value = serde_json::from_str(&meta_str).unwrap_or_else(|_| json!({}));
+            list.push(json!({
+                "id": id,
+                "at": at,
+                "session_id": session_id,
+                "role": role,
+                "kind": kind,
+                "text": text,
+                "meta": meta,
+            }));
+        }
+        list.reverse();
+        Ok(list)
+    }
+
+    pub fn clear_voice_history(&self) -> Result<()> {
+        {
+            let c = self.conn.lock().unwrap();
+            c.execute("DELETE FROM voice_log", [])?;
+        }
+        *self.voice_file.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        for name in ["voice.jsonl", "voice-previous.jsonl"] {
+            let file = self.dir.join(name);
+            if file.is_file() {
+                std::fs::remove_file(file)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn clear_journal(&self) -> Result<()> {
         {
             let c = self.conn.lock().unwrap();
@@ -522,6 +691,7 @@ impl Store {
                 std::fs::remove_file(file)?
             }
         }
+        self.clear_voice_history()?;
         Ok(())
     }
 }
@@ -596,5 +766,125 @@ mod chat_tests {
         assert_eq!(store.today().unwrap(), (0, 0, 0.0));
         store.cost("decision-2", 1200, 300, 0.015).unwrap();
         assert_eq!(store.today().unwrap(), (1200, 300, 0.015));
+    }
+
+    #[test]
+    fn migrates_v3_database_to_v4_and_persists_redacted_voice_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing_turn = json!({"goal":"keep me","text":"still here"});
+        {
+            let db = Connection::open(dir.path().join("workspace.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE facts(id INTEGER PRIMARY KEY,body TEXT UNIQUE NOT NULL, created TEXT NOT NULL,embedding BLOB);
+                 CREATE VIRTUAL TABLE terms USING fts5(body,content='facts',content_rowid='id',tokenize='porter unicode61');
+                 CREATE TABLE journal(id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+                 CREATE TABLE usage(id INTEGER PRIMARY KEY, at TEXT NOT NULL, model TEXT NOT NULL, input INTEGER NOT NULL,output INTEGER NOT NULL, cost REAL NOT NULL);
+                 CREATE TABLE conversation(id INTEGER PRIMARY KEY, payload TEXT NOT NULL, chat_id INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE chats(id INTEGER PRIMARY KEY);
+                 CREATE TABLE active_chat(slot INTEGER PRIMARY KEY CHECK(slot=1), chat_id INTEGER NOT NULL);
+                 CREATE TABLE workflows(name TEXT PRIMARY KEY COLLATE NOCASE,payload TEXT NOT NULL);
+                 CREATE TABLE workflow_repetitions(signature TEXT PRIMARY KEY, runs INTEGER NOT NULL);
+                 INSERT INTO chats(id) VALUES(1);
+                 INSERT INTO active_chat(slot,chat_id) VALUES(1,1);
+                 PRAGMA user_version=3;",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO conversation(payload, chat_id) VALUES(?, 1)",
+                [existing_turn.to_string()],
+            )
+            .unwrap();
+        }
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.conversation().unwrap(),
+            std::slice::from_ref(&existing_turn)
+        );
+        let version: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+
+        let redactor = Redactor::new(vec!["super-secret-custom-token".into()]);
+        store.log_voice(
+            &redactor,
+            "sess-1",
+            "user",
+            "transcript",
+            "Email alice@example.com with sk-1234567890abcdef and super-secret-custom-token",
+            json!({
+                "goal": "use AIzaSyD1234567890123456789012345678",
+                "nested": {"token": "password=mysecretpass"}
+            }),
+        );
+        store.log_voice(
+            &redactor,
+            "sess-1",
+            "tool",
+            "tool",
+            "Closed System Settings",
+            json!({"callId": "call-1", "name": "run_desktop_task", "ok": true, "receipt": "checked"}),
+        );
+
+        let rows = store.voice_history(10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["role"], "user");
+        assert_eq!(rows[0]["kind"], "transcript");
+        let text = rows[0]["text"].as_str().unwrap();
+        assert!(!text.contains("alice@example.com"));
+        assert!(!text.contains("sk-1234567890abcdef"));
+        assert!(!text.contains("super-secret-custom-token"));
+        assert!(text.contains("[address]"));
+        assert!(text.contains("[private]"));
+        let meta_goal = rows[0]["meta"]["goal"].as_str().unwrap();
+        assert!(!meta_goal.contains("AIzaSyD"));
+        assert!(meta_goal.contains("[private]"));
+        let nested = rows[0]["meta"]["nested"]["token"].as_str().unwrap();
+        assert!(!nested.contains("mysecretpass"));
+        assert!(nested.contains("[private]"));
+
+        assert_eq!(rows[1]["role"], "tool");
+        assert_eq!(rows[1]["meta"]["name"], "run_desktop_task");
+        assert_eq!(rows[1]["meta"]["ok"], true);
+        assert_eq!(rows[1]["meta"]["receipt"], "checked");
+
+        let jsonl = std::fs::read_to_string(dir.path().join("voice.jsonl")).unwrap();
+        assert_eq!(jsonl.lines().count(), 2);
+        assert!(!jsonl.contains("sk-1234567890abcdef"));
+        assert!(!jsonl.contains("super-secret-custom-token"));
+        assert!(!jsonl.contains("alice@example.com"));
+        assert!(!jsonl.contains("AIzaSyD"));
+
+        store.clear_voice_history().unwrap();
+        assert!(store.voice_history(10).unwrap().is_empty());
+        assert!(!dir.path().join("voice.jsonl").exists());
+    }
+
+    #[test]
+    fn voice_log_caps_at_500_rows_and_clear_journal_clears_voice_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let redactor = Redactor::default();
+        for i in 1..=515 {
+            store.log_voice(
+                &redactor,
+                "sess-cap",
+                "user",
+                "transcript",
+                &format!("turn {i}"),
+                json!({"index": i}),
+            );
+        }
+        let rows = store.voice_history(600).unwrap();
+        assert_eq!(rows.len(), 500);
+        assert_eq!(rows.first().unwrap()["text"], "turn 16");
+        assert_eq!(rows.last().unwrap()["text"], "turn 515");
+
+        store.clear_journal().unwrap();
+        assert!(store.voice_history(10).unwrap().is_empty());
+        assert!(!dir.path().join("voice.jsonl").exists());
     }
 }

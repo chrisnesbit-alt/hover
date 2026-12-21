@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 pub const TOOLS:[(&str,&str,&str);7]=[
-    ("run_desktop_task","Carry out a desktop action or follow-up. Preserve the speaker's goal, constraints and references.","goal"),
+    ("run_desktop_task","Carry out a desktop action or follow-up, including opening, closing, or quitting apps and windows, browsing, clicking, typing, and workflows. Preserve the speaker's goal, constraints, and references.","goal"),
     ("research_with_firecrawl","Search public web pages, scrape a URL, or build a dataset.","query_or_url"),
     ("inspect_screen","Answer a question about the active window or display layout without taking an action. Preserve the requested display.","question"),
     ("recall_memory","Find a fact the user explicitly asks to recall from local memory.","query"),
@@ -28,11 +28,28 @@ pub fn fish_tool(index: usize) -> Value {
     let mut props = json!({});
     let mut required = Vec::new();
     if !arg.is_empty() {
-        props[arg] = json!({"type":"string","minLength":1,"maxLength":1600});
+        let arg_description = match arg {
+            "goal" => "Full user request to execute on the Mac, including app or window names to open, close, or quit, constraints, and display references.",
+            "query_or_url" => "Search query, public URL to scrape, or dataset topic to research.",
+            "question" => "Question about visible text, controls, windows, or display layout.",
+            "query" => "Keywords or topic to search in saved local memory.",
+            "fact" => "Short non-sensitive fact to save to local memory.",
+            _ => "Tool input.",
+        };
+        props[arg] = json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1600,
+            "description": arg_description
+        });
         required.push(arg);
     }
     if name == "research_with_firecrawl" {
-        props["mode"] = json!({"type":"string","enum":["search","scrape","dataset"]})
+        props["mode"] = json!({
+            "type": "string",
+            "enum": ["search", "scrape", "dataset"],
+            "description": "Optional Firecrawl mode: 'search' for web search, 'scrape' for one URL, or 'dataset' for structured extraction."
+        })
     }
     if name == "point_on_screen" {
         props["x"] = json!({
@@ -502,6 +519,24 @@ mod tests {
             json!({"x": 0.5, "y": 0.5, "label": "bad\nline"}),
         ] {
             assert!(argument("point_on_screen", &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn every_tool_parameter_has_a_description_and_desktop_task_covers_closing_apps() {
+        for (index, (name, desc, _)) in TOOLS.iter().enumerate() {
+            if *name == "run_desktop_task" {
+                assert!(desc.contains("closing") && desc.contains("quitting"));
+            }
+            for schema in [fish_tool(index), gemini_function(index)] {
+                let props = schema["parameters"]["properties"].as_object().unwrap();
+                for (key, prop) in props {
+                    assert!(
+                        prop["description"].as_str().is_some_and(|d| !d.is_empty()),
+                        "missing description for {name}.{key}"
+                    );
+                }
+            }
         }
     }
 }

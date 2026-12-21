@@ -12,6 +12,7 @@
 #import <os/lock.h>
 #import <signal.h>
 #import <stdatomic.h>
+#import <errno.h>
 #import <unistd.h>
 #import "system-plane.h"
 
@@ -2727,6 +2728,149 @@ bool rd_hide_app(const char *appName) {
             }
         }
         return false;
+    }
+}
+static BOOL isProtectedQuitName(NSString *needle) {
+    static NSSet<NSString *> *blocked;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        blocked = [NSSet setWithArray:@[
+            @"hover",
+            @"reflexdesk",
+            @"app.reflexdesk.desktop",
+            @"finder",
+            @"com.apple.finder",
+            @"dock",
+            @"com.apple.dock",
+            @"windowserver",
+            @"window server",
+            @"windowmanager",
+            @"com.apple.windowmanager",
+            @"loginwindow",
+            @"com.apple.loginwindow",
+            @"systemuiserver",
+            @"com.apple.systemuiserver",
+            @"control center",
+            @"controlcenter",
+            @"com.apple.controlcenter",
+        ]];
+    });
+    if ([blocked containsObject:needle]) return YES;
+    NSRunningApplication *selfApp = NSRunningApplication.currentApplication;
+    if (selfApp.localizedName && [selfApp.localizedName.lowercaseString isEqualToString:needle])
+        return YES;
+    if (selfApp.bundleIdentifier && [selfApp.bundleIdentifier.lowercaseString isEqualToString:needle])
+        return YES;
+    return NO;
+}
+static BOOL isProtectedRunningApp(NSRunningApplication *app) {
+    if (!app) return YES;
+    pid_t pid = app.processIdentifier;
+    if (pid <= 0 || pid == getpid() || pid == NSRunningApplication.currentApplication.processIdentifier)
+        return YES;
+    NSString *selfBundle = NSRunningApplication.currentApplication.bundleIdentifier;
+    if (selfBundle.length && app.bundleIdentifier &&
+        [app.bundleIdentifier caseInsensitiveCompare:selfBundle] == NSOrderedSame)
+        return YES;
+    if (app.bundleIdentifier && isProtectedQuitName(app.bundleIdentifier.lowercaseString))
+        return YES;
+    if (app.localizedName && isProtectedQuitName(app.localizedName.lowercaseString))
+        return YES;
+    return NO;
+}
+static NSSet<NSString *> *quitTargetNames(NSString *clean) {
+    NSString *needle = clean.lowercaseString;
+    NSMutableSet<NSString *> *targets = [NSMutableSet setWithObject:needle];
+    if ([needle isEqualToString:@"system settings"] ||
+        [needle isEqualToString:@"system preferences"] ||
+        [needle isEqualToString:@"systempreferences"] ||
+        [needle isEqualToString:@"com.apple.systempreferences"]) {
+        [targets addObjectsFromArray:@[
+            @"system settings",
+            @"system preferences",
+            @"systempreferences",
+            @"com.apple.systempreferences",
+        ]];
+    }
+    return targets;
+}
+static BOOL runningAppMatchesTargets(NSRunningApplication *app, NSSet<NSString *> *targets) {
+    if (app.localizedName && [targets containsObject:app.localizedName.lowercaseString])
+        return YES;
+    if (app.bundleIdentifier) {
+        NSString *bid = app.bundleIdentifier.lowercaseString;
+        if ([targets containsObject:bid]) return YES;
+        NSRange dot = [bid rangeOfString:@"." options:NSBackwardsSearch];
+        if (dot.location != NSNotFound && dot.location + 1 < bid.length) {
+            NSString *tail = [bid substringFromIndex:dot.location + 1];
+            if (tail.length >= 2 && [targets containsObject:tail]) return YES;
+        }
+    }
+    if (app.bundleURL) {
+        NSString *stem = app.bundleURL.lastPathComponent.stringByDeletingPathExtension.lowercaseString;
+        if (stem.length && [targets containsObject:stem]) return YES;
+        NSBundle *bundle = [NSBundle bundleWithURL:app.bundleURL];
+        for (NSDictionary *info in @[ bundle.localizedInfoDictionary ?: @{}, bundle.infoDictionary ?: @{} ]) {
+            for (NSString *key in @[ @"CFBundleDisplayName", @"CFBundleName" ]) {
+                id val = info[key];
+                if ([val isKindOfClass:NSString.class] && [targets containsObject:((NSString *)val).lowercaseString])
+                    return YES;
+            }
+        }
+    }
+    return NO;
+}
+static BOOL runningAppTerminated(NSRunningApplication *app) {
+    if (!app || app.terminated) return YES;
+    pid_t pid = app.processIdentifier;
+    if (pid <= 0) return YES;
+    if ([NSRunningApplication runningApplicationWithProcessIdentifier:pid] == nil) return YES;
+    if (kill(pid, 0) != 0 && errno == ESRCH) return YES;
+    return NO;
+}
+// Returns: 1 = terminated, 0 = not running, -1 = refused/protected, -2 = still open / refused quit
+int rd_quit_app(const char *appName) {
+    @autoreleasepool {
+        if (!appName || !appName[0]) return 0;
+        NSString *raw = [NSString stringWithUTF8String:appName];
+        if (!raw) return 0;
+        NSString *clean = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!clean.length) return 0;
+        if ([clean.lowercaseString hasSuffix:@".app"] && clean.length > 4)
+            clean = [clean substringToIndex:clean.length - 4];
+        NSString *needle = clean.lowercaseString;
+        if (isProtectedQuitName(needle)) return -1;
+        NSSet<NSString *> *targets = quitTargetNames(clean);
+        NSMutableArray<NSRunningApplication *> *matches = [NSMutableArray new];
+        BOOL sawNonRegular = NO;
+        for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+            if (app.terminated) continue;
+            if (!runningAppMatchesTargets(app, targets)) continue;
+            if (app.activationPolicy != NSApplicationActivationPolicyRegular) {
+                sawNonRegular = YES;
+                continue;
+            }
+            if (isProtectedRunningApp(app)) return -1;
+            [matches addObject:app];
+        }
+        if (!matches.count) return sawNonRegular ? -1 : 0;
+        for (NSRunningApplication *app in matches) {
+            if (runningAppTerminated(app)) continue;
+            if (![app terminate] && !runningAppTerminated(app)) return -2;
+        }
+        BOOL allTerminated = NO;
+        for (int i = 0; i <= 30; i++) {
+            allTerminated = YES;
+            for (NSRunningApplication *app in matches) {
+                if (!runningAppTerminated(app)) {
+                    allTerminated = NO;
+                    break;
+                }
+            }
+            if (allTerminated) break;
+            if (i < 30) usleep(50 * 1000);
+        }
+        return allTerminated ? 1 : -2;
     }
 }
 // mode: 0 = set mute (percent != 0 -> muted), 1 = set absolute percent (0..100), 2 = step delta (percent = -10..+10)

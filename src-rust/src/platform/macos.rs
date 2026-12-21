@@ -55,6 +55,7 @@ extern "C" {
     fn rd_open_url(url: *const c_char, app: *const c_char, background: bool) -> bool;
     fn rd_open_app(app: *const c_char) -> bool;
     fn rd_hide_app(app: *const c_char) -> bool;
+    fn rd_quit_app(app: *const c_char) -> i32;
     fn rd_set_volume(mode: i32, value: i32) -> i32;
     fn rd_window_action(pid: i32, wid: u32, action: i32, target_display: u32) -> bool;
 }
@@ -426,6 +427,33 @@ fn title_change_only(before: &WindowInfo, after: &WindowInfo) -> bool {
         && before.app == after.app
         && before.bounds == after.bounds
         && before.title != after.title
+}
+
+fn interpret_quit_status(app: &str, code: i32) -> Result<bool> {
+    match code {
+        1 => Ok(true),
+        0 => Ok(false),
+        -1 => bail!("Hover will not quit {app} because it is a protected app."),
+        -2 => bail!(
+            "{app} stayed open after Hover asked it to quit. Check for unsaved changes or a confirmation dialog."
+        ),
+        _ => bail!("Could not quit {app}."),
+    }
+}
+
+#[test]
+fn quit_status_maps_terminated_missing_protected_and_refused() {
+    assert!(interpret_quit_status("System Settings", 1).unwrap());
+    assert!(!interpret_quit_status("System Settings", 0).unwrap());
+    assert!(interpret_quit_status("Finder", -1)
+        .unwrap_err()
+        .to_string()
+        .contains("protected"));
+    assert!(interpret_quit_status("Notes", -2)
+        .unwrap_err()
+        .to_string()
+        .contains("stayed open"));
+    assert!(interpret_quit_status("Notes", -99).is_err());
 }
 
 #[test]
@@ -947,6 +975,11 @@ impl DesktopDriver for Native {
     fn hide_app(&self, app: &str) -> Result<bool> {
         let c_app = CString::new(app)?;
         Ok(unsafe { rd_hide_app(c_app.as_ptr()) })
+    }
+    fn close_app(&self, app: &str) -> Result<bool> {
+        let c_app = CString::new(app)?;
+        let status = unsafe { rd_quit_app(c_app.as_ptr()) };
+        interpret_quit_status(app, status)
     }
     fn window_action(&self, action: &str, display: Option<u32>) -> Result<String> {
         let code = match action {

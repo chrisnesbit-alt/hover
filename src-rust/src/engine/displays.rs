@@ -256,9 +256,39 @@ pub(super) fn describe(displays: &[Display], redactor: &guard::Redactor) -> Stri
     lines.join("\n")
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum WindowProcedure {
     Tile(&'static str, Option<TargetDisplay>),
     Hide(String),
+    Close(String),
+}
+
+fn resolve_close_app(raw: &str) -> Option<String> {
+    let mut target = raw.trim();
+    for prefix in ["the ", "my "] {
+        if let Some(stripped) = target.strip_prefix(prefix) {
+            target = stripped.trim();
+            break;
+        }
+    }
+    for suffix in [" application", " app", " window"] {
+        if let Some(stripped) = target.strip_suffix(suffix) {
+            target = stripped.trim();
+            break;
+        }
+    }
+    if target.is_empty()
+        || matches!(
+            target,
+            "this" | "that" | "it" | "window" | "windows" | "tab" | "tabs" | "app" | "application"
+        )
+    {
+        return None;
+    }
+    if matches!(target, "system settings" | "system preferences") {
+        return Some("System Settings".into());
+    }
+    navigation::installed_application(target)
 }
 
 pub(super) fn is_window_procedure(input: &str) -> bool {
@@ -266,9 +296,15 @@ pub(super) fn is_window_procedure(input: &str) -> bool {
 }
 fn parse_window_procedure(input: &str) -> Option<WindowProcedure> {
     let q = crate::controls::command(input).to_ascii_lowercase();
-    if let Some(rest) = q.strip_prefix("hide ") {
+    let core = crate::utterance::tail(&q);
+    if let Some(rest) = core.strip_prefix("hide ") {
         let app = navigation::installed_application(rest.trim())?;
         return Some(WindowProcedure::Hide(app));
+    }
+    for verb in ["close out of ", "close out ", "close down ", "close ", "quit "] {
+        if let Some(rest) = core.strip_prefix(verb) {
+            return resolve_close_app(rest).map(WindowProcedure::Close);
+        }
     }
     static MAXIMIZE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:(?:maximize|expand) (?:this |the |my )?window|(?:make|get) (?:this |the |my )?window (?:as big as (?:it (?:goes|gets|can get)|possible)(?:,? like fill the whole screen)?|fill (?:the )?(?:whole |entire )?(?:screen|display)))$").unwrap()
@@ -380,11 +416,64 @@ impl Run<'_> {
         self.ready().await?;
         self.via = "Direct · Window".into();
         self.step = 1;
+        let activity = match &proc {
+            WindowProcedure::Close(app) => format!("Closing {app}"),
+            WindowProcedure::Hide(app) => format!("Hiding {app}"),
+            WindowProcedure::Tile(_, _) => "Arranging window".into(),
+        };
         self.engine.event(
             "desktop",
-            json!({"req_id":self.id,"mode":self.mode,"activity":"Arranging window"}),
+            json!({"req_id":self.id,"mode":self.mode,"activity":activity}),
         );
         let done = match proc {
+            WindowProcedure::Close(app) => {
+                let proposal = format!("Close {app}");
+                if !self.mode.bypasses_review(self.origin) {
+                    let reason = "Confirm before closing an application";
+                    let card = Review {
+                        nonce: Uuid::new_v4().to_string(),
+                        req_id: self.id.clone(),
+                        label: proposal.clone(),
+                        context: app.clone(),
+                        reason: reason.into(),
+                        details: format!("Quit {app}. Unsaved work may prompt to save."),
+                        probability: 0.,
+                        rect: Rect::default(),
+                        expires: review_expiry(),
+                    };
+                    self.log("review", &proposal, reason, None, None, None)?;
+                    self.review(card).await?;
+                    self.check_drive_mode()?;
+                }
+                let dev = self.engine.device.clone();
+                let lock = self.engine.lock.clone();
+                let t = self.ticket;
+                let name = app.clone();
+                let closed = tokio::task::spawn_blocking(move || {
+                    ensure!(lock.live(t), "Window action stopped");
+                    dev.close_app(&name)
+                })
+                .await??;
+                let done = if closed {
+                    format!("Closed {app}.")
+                } else {
+                    format!("{app} is not open.")
+                };
+                self.log(
+                    "complete",
+                    &done,
+                    "Direct window procedure",
+                    None,
+                    None,
+                    None,
+                )?;
+                return Ok(Some(json!({
+                    "answer": done,
+                    "message": done,
+                    "closed": closed,
+                    "verified": true,
+                })));
+            }
             WindowProcedure::Hide(app) => {
                 let dev = self.engine.device.clone();
                 let lock = self.engine.lock.clone();
@@ -508,5 +597,250 @@ mod tests {
             assert_eq!(nav.target(), "Calculator");
         }
         assert!(open_target("On your screen, open Calculator and click History").is_err());
+    }
+
+    #[test]
+    fn parse_window_procedure_handles_close_and_quit_without_hijacking_tabs() {
+        for (input, expected) in [
+            ("close System Settings", "System Settings"),
+            ("Close System Settings window", "System Settings"),
+            ("close System Settings for me please", "System Settings"),
+            (
+                "Can you close the System Settings window for me please?",
+                "System Settings",
+            ),
+            ("close System Preferences", "System Settings"),
+            ("quit Safari", "Safari"),
+            ("quit Notes", "Notes"),
+            ("close the Notes app", "Notes"),
+            ("please close the Notes application right now", "Notes"),
+            ("close out of Safari", "Safari"),
+        ] {
+            assert_eq!(
+                parse_window_procedure(input),
+                Some(WindowProcedure::Close(expected.into())),
+                "expected Close({expected}) for: {input}"
+            );
+        }
+        for rejected in [
+            "close this tab",
+            "close those tabs",
+            "close the tabs you just opened",
+            "close the window",
+            "close this window",
+            "close window",
+            "close Safari tab",
+            "close Safari tabs",
+            "close Safari and open Notes",
+            "Don't close System Settings",
+            "How do I close System Settings?",
+            "close it",
+        ] {
+            assert_eq!(
+                parse_window_procedure(rejected),
+                None,
+                "should not parse as window procedure: {rejected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn close_app_respects_safety_modes_and_returns_verified_receipts() {
+        use crate::{
+            guard::Interlock,
+            model::{Action, Frame, Mode, Origin, Permissions, WindowInfo},
+            platform::DesktopDriver,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct MockCloseDriver {
+            running: Mutex<Vec<String>>,
+            calls: Mutex<Vec<String>>,
+            fail_with: Mutex<Option<String>>,
+        }
+        impl DesktopDriver for MockCloseDriver {
+            fn supports(&self) -> crate::platform::Capabilities {
+                crate::platform::Capabilities::everything()
+            }
+            fn permissions(&self) -> Permissions {
+                Permissions::default()
+            }
+            fn permissions_page(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn observe(&self, _: bool) -> Result<Frame> {
+                bail!("Hover Console is frontmost; close_app must not require observe()")
+            }
+            fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+                Ok(())
+            }
+            fn dispatch(&self, _: &WindowInfo, _: &Action, _: &Interlock, _: u64) -> Result<()> {
+                bail!("close_app must not dispatch synthetic input")
+            }
+            fn close_app(&self, app: &str) -> Result<bool> {
+                self.calls.lock().unwrap().push(app.to_owned());
+                if let Some(err) = self.fail_with.lock().unwrap().clone() {
+                    bail!("{err}");
+                }
+                let mut running = self.running.lock().unwrap();
+                if let Some(pos) = running.iter().position(|a| a.eq_ignore_ascii_case(app)) {
+                    running.remove(pos);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Arc::new(MockCloseDriver {
+            running: Mutex::new(vec!["System Settings".into(), "Notes".into()]),
+            calls: Mutex::new(vec![]),
+            fail_with: Mutex::new(None),
+        });
+        let review_nonce = Arc::new(Mutex::new(None::<String>));
+        let review_notify = Arc::new(tokio::sync::Notify::new());
+        let seen_nonce = review_nonce.clone();
+        let notify_sink = review_notify.clone();
+        let engine = Arc::new(
+            Runtime::new(
+                dir.path().into(),
+                driver.clone(),
+                Keys::default(),
+                Prefs::default(),
+                Arc::new(Network),
+                Arc::new(move |event, data| {
+                    if event == "review" {
+                        if let Some(nonce) = data["nonce"].as_str() {
+                            *seen_nonce.lock().unwrap() = Some(nonce.to_owned());
+                            notify_sink.notify_one();
+                        }
+                    }
+                }),
+            )
+            .unwrap(),
+        );
+
+        // Background mode blocks safely without calling close_app.
+        *engine.mode.lock().unwrap() = Mode::Background;
+        let bg = engine
+            .run(
+                "bg-close".into(),
+                "close System Settings".into(),
+                Origin::Voice,
+            )
+            .await;
+        assert!(bg.is_err());
+        assert!(driver.calls.lock().unwrap().is_empty());
+
+        // DryRun mode previews only without calling close_app.
+        *engine.mode.lock().unwrap() = Mode::DryRun;
+        let dry = engine
+            .run(
+                "dry-close".into(),
+                "close System Settings".into(),
+                Origin::Local,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dry["needs_drive"], true);
+        assert!(dry["message"].as_str().unwrap().starts_with("Preview"));
+        assert!(driver.calls.lock().unwrap().is_empty());
+
+        // Guide mode previews only (needs_drive = false) without calling close_app.
+        *engine.mode.lock().unwrap() = Mode::Guide;
+        let guide = engine
+            .run(
+                "guide-close".into(),
+                "close System Settings".into(),
+                Origin::Local,
+            )
+            .await
+            .unwrap();
+        assert_eq!(guide["needs_drive"], false);
+        assert!(guide["message"].as_str().unwrap().starts_with("Preview"));
+        assert!(driver.calls.lock().unwrap().is_empty());
+
+        // Drive (Safety) mode requires an approval card before quitting.
+        *engine.mode.lock().unwrap() = Mode::Drive;
+        *review_nonce.lock().unwrap() = None;
+        let engine_decline = engine.clone();
+        let task_decline = tokio::spawn(async move {
+            engine_decline
+                .run("drive-decline".into(), "quit Notes".into(), Origin::Local)
+                .await
+        });
+        loop {
+            if let Some(nonce) = review_nonce.lock().unwrap().take() {
+                engine.respond(&nonce, false).unwrap();
+                break;
+            }
+            review_notify.notified().await;
+        }
+        let declined = task_decline.await.unwrap();
+        assert!(declined.is_err());
+        assert!(driver.calls.lock().unwrap().is_empty());
+
+        // Drive mode approved executes close_app and returns verified receipt.
+        *review_nonce.lock().unwrap() = None;
+        let engine_approve = engine.clone();
+        let task_approve = tokio::spawn(async move {
+            engine_approve
+                .run("drive-approve".into(), "quit Notes".into(), Origin::Local)
+                .await
+        });
+        loop {
+            if let Some(nonce) = review_nonce.lock().unwrap().take() {
+                engine.respond(&nonce, true).unwrap();
+                break;
+            }
+            review_notify.notified().await;
+        }
+        let approved = task_approve.await.unwrap().unwrap();
+        assert_eq!(approved["message"], "Closed Notes.");
+        assert_eq!(approved["closed"], true);
+        assert_eq!(approved["verified"], true);
+        assert_eq!(*driver.calls.lock().unwrap(), vec!["Notes".to_string()]);
+
+        // Yolo mode quits immediately with no review card, even when observe() fails.
+        *engine.mode.lock().unwrap() = Mode::Yolo;
+        *review_nonce.lock().unwrap() = None;
+        let yolo = engine
+            .run(
+                "yolo-close".into(),
+                "close System Settings for me please".into(),
+                Origin::Voice,
+            )
+            .await
+            .unwrap();
+        assert!(review_nonce.lock().unwrap().is_none());
+        assert_eq!(yolo["message"], "Closed System Settings.");
+        assert_eq!(yolo["answer"], "Closed System Settings.");
+        assert_eq!(yolo["closed"], true);
+        assert_eq!(yolo["verified"], true);
+
+        // Second Yolo close when app is no longer running returns clean not-open receipt.
+        let not_open = engine
+            .run(
+                "yolo-not-open".into(),
+                "close System Settings".into(),
+                Origin::Voice,
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_open["message"], "System Settings is not open.");
+        assert_eq!(not_open["closed"], false);
+        assert_eq!(not_open["verified"], true);
+
+        // Protected / refused error from driver surfaces cleanly.
+        *driver.fail_with.lock().unwrap() =
+            Some("Hover will not quit Finder because it is a protected app.".into());
+        let refused = engine
+            .run("yolo-refused".into(), "close Finder".into(), Origin::Voice)
+            .await;
+        assert!(refused
+            .unwrap_err()
+            .to_string()
+            .contains("protected app"));
     }
 }
