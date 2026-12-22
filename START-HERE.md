@@ -90,6 +90,12 @@ Voice is configured separately from your main text model, so you can pair any br
   2. Select **Gemini Live Duplex 1** (full-duplex) or **Gemini Live 1** (half-duplex; press Space to interrupt) in the voice selector on **Session**.
 - **Text only:** Leave voice off. Every desktop, research, workflow, and Studio tool works identically by typing.
 
+Choose **Connections > Voice > Test mic** to check the input level locally before starting a call. Turn on **Start calls muted**, save, then use **Hold to talk** in the floating bar. A muted call can still use provider credits. [See the controls](README.md#test-your-mic-and-hold-to-talk).
+
+## Optional phone companion
+
+[Pair a phone](README.md#phone-companion-preview) over a private connection to request one button click at a time. The computer must be in Safety mode. Review each request there. When finished, end the session and stop Tailscale Serve in the terminal.
+
 ## Optional power-ups from the video
 
 - **Fast click verification (Gemini Decision 2):** Add `GOOGLE_API_KEY` and enable Decision 2 in **Connections**. Runs five safety, targeting, injection, and verification checks in one zero-output-token pass (documented by Google at 120 to 170 ms and $0.10 per 1M input tokens).

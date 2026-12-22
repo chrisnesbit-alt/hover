@@ -9,7 +9,11 @@ static bool requiresSystemHitTest(int layer, CGRect window, CGRect display,
     if (CGRectIsEmpty(display) || !CGRectEqualToRect(display, window))
         return false;
     switch (layer) {
+        case 20:
+            return [bundle isEqual:@"com.apple.dock"] &&
+                   [path isEqual:@"/System/Library/CoreServices/Dock.app"];
         case 21:
+        case 23: // Notification Center backing surface on macOS 27.
             return [bundle isEqual:@"com.apple.notificationcenterui"] &&
                    [path isEqual:@"/System/Library/CoreServices/NotificationCenter.app"];
         case 24:

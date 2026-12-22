@@ -1,4 +1,6 @@
+import { MicCheck } from './mic-check.js'
 import { geminiSettings, catalogDialog, catalog } from './voice-catalog.js'
+import { phoneForm, phonePanel } from './phone-panel.js'
 import { bridgeForm, bridgePanel } from './bridge.js'
 import { providerForm, providerPanel, pendingLogin } from './providers.js'
 import { $, all, icon, safe, option, select, sw, header, voices, googleVoice, fireIcon } from './layout.js'
@@ -76,7 +78,15 @@ function form() {
        </aside>
        <div class="voice-fields">
        <div class="field-grid"><label>Service${select('voice', voices, 'Voice service')}</label><label>Microphone${select('mic', { '': 'System default' }, 'Microphone')}</label></div>
-        <div id="mic-options">${sw('direct_mic', 'Direct input', 'Boost quiet interfaces. Use headphones and system default for a Mac studio mic on input 1.')}</div>
+        <div class="mic-check" id="mic-check">
+          <div class="button-row">
+            <button type="button" id="check-input" class="soft" aria-describedby="check-hint">Test mic</button>
+            <span class="mic-level" role="meter" aria-label="Microphone level" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100"><span></span></span>
+            <button type="button" class="quiet" data-permission="microphone" id="mic-settings" hidden>Open settings ${icon('arrow-square-out')}</button>
+          </div>
+          <p class="hint" role="status" id="check-hint"></p>
+        </div>
+        <div id="mic-options">${sw('start_muted', 'Start calls muted', 'Hold to talk in the floating bar, or unmute for continuous speech. Connected time may still be billed.')}${sw('direct_mic', 'Direct input', 'Boost quiet interfaces. Use headphones and system default for a Mac studio mic on input 1.')}</div>
         <div id="fish-voice">${field('fish_voice', 'Voice ID', 'Account default')}</div>
         <p class="hint" id="fish-live-note" hidden>Uses Fish Realtime1-Mini with a Fish API key. No private agent required. Connected time is billed even on mute. Audio, tool results and transcripts go to Fish under your account’s retention settings.</p>
         <div id="agent">
@@ -109,6 +119,7 @@ function form() {
         <div class="button-row"><button data-login="gws" type="button" class="soft" id="login-workspace" hidden>Sign in with Google ${icon('arrow-square-out')}</button><span class="hint" id="gws-note" hidden>Requests read access to Gmail and Calendar.</span></div>
       </div>
       ${bridgeForm()}
+      ${phoneForm()}
       <div class="group"><h2>Appearance</h2><div class="field-grid"><label>Theme${select('theme', themes, 'Theme')}</label></div><p class="hint" id="theme-hint" hidden></p></div>
       <div class="group"><h2>Local profile</h2><div class="field-grid">${field('display_name', 'Display name', 'Optional', 'maxlength="32"') + field('timezone', 'Time zone', 'local', 'maxlength="64"')}</div><p class="hint">Use local for the system time zone, or enter an IANA name such as Europe/London.</p></div><div class="group"><h2>Application</h2><div class="button-row"><button class="quiet" type="button" data-action="licenses">Interface licenses</button><button type="button" class="soft danger push" data-action="quit">Quit Hover</button></div></div>
     </div>
@@ -120,6 +131,47 @@ export function connections({ send, save, refresh, current, notify, protect, ope
   root.innerHTML = form() + catalogDialog()
   const library = catalog({ current, changed, send })
   const micReady = !!navigator.mediaDevices?.getUserMedia
+  const checkButton = $('#check-input')
+  const meter = $('.mic-level')
+  const hint = $('#check-hint')
+  const check = new MicCheck(({ message, active, level, permission }) => {
+    const percent = Math.round(level * 100)
+    meter.firstElementChild.style.width = percent + '%'
+    meter.setAttribute('aria-valuenow', String(percent))
+    if (checkButton.getAttribute('aria-pressed') !== String(active)) {
+      checkButton.textContent = active ? 'Stop test' : 'Test mic'
+      checkButton.setAttribute('aria-pressed', String(active))
+    }
+    $('#mic-settings').hidden = !permission
+    const text = message || defaultHint()
+    if (hint.textContent !== text) hint.textContent = text
+  })
+  function defaultHint() {
+    return $('#direct_mic').checked ? 'Tests the selected device locally for 8 seconds, before Direct input processing.' :
+      'Check the input level for 8 seconds. No recording or voice call.'
+  }
+  function resetCheck() {
+    check.stop()
+    $('#mic-settings').hidden = true
+    hint.textContent = defaultHint()
+  }
+  checkButton.onclick = (event) => {
+    if (!event.isTrusted || document.hidden || activePanel !== 'voice') return
+    if (check.test) return check.stop()
+    if (document.body.classList.contains('live')) {
+      hint.textContent = 'End the current voice call before testing.'
+      return
+    }
+    if (!navigator.mediaDevices?.getUserMedia || !window.AudioContext) {
+      hint.textContent = 'Microphone testing is unavailable here. Use your system sound settings.'
+      return
+    }
+    library.stop()
+    void check.start($('#mic').value)
+  }
+  window.addEventListener('pagehide', () => check.stop())
+  window.addEventListener('blur', () => check.stop())
+  document.addEventListener('visibilitychange', () => { if (document.hidden) check.stop() })
   const rtc = !!window.RTCPeerConnection,
     pcm = !!window.AudioWorkletNode
   const portraits = {
@@ -137,6 +189,7 @@ export function connections({ send, save, refresh, current, notify, protect, ope
     activePanel = 'planner',
     version = null,
     generation = 0
+  const phone = phonePanel({ send, notify, protect })
   const bridge = bridgePanel({ send, current, notify, protect })
   const provider = providerPanel({ current, send, notify, values, changed, probe, protect })
   for (const x of all('[data-section]')) {
@@ -147,7 +200,9 @@ export function connections({ send, save, refresh, current, notify, protect, ope
   }
   const panel = (name = activePanel, focus = true) => {
     if (!(name in sections)) return
+    resetCheck()
     bridge.conceal()
+    phone.conceal()
     activePanel = name
     const target = $('#settings-' + name)
     // Reattach the form after a native hide/show. This refreshes the accessibility
@@ -204,11 +259,14 @@ export function connections({ send, save, refresh, current, notify, protect, ope
     $('#gemini-audio').hidden = !googleVoice(voice)
     $('#gemini-mode').textContent =
       voice === 'duplex'
-        ? 'Audio and live 1 FPS vision. Google bills connected time, even on mute. End the call to stop billing.'
+        ? 'Audio and live 1 FPS vision. For Duplex, hold until the action starts. Muting blocks new actions. Google bills connected time, even on mute.'
         : 'Audio and live 1 FPS vision. Press Space to interrupt a reply. Your mic pauses during playback to prevent echo.'
     $('#text-hint').hidden = voice !== 'text'
     $('#mic').disabled = voice === 'text'
     $('#mic-options').hidden = voice === 'text'
+    $('#mic-check').hidden = voice === 'text'
+    if (voice === 'text') resetCheck()
+    if (!hint.textContent) hint.textContent = defaultHint()
     $('#pixels').disabled = $('#thumbnails').disabled = !$('#screen').checked
     provider.update(dirty)
   }
@@ -316,6 +374,7 @@ export function connections({ send, save, refresh, current, notify, protect, ope
     return next
   }
   async function commit() {
+    resetCheck()
     if (!$('#preferences').reportValidity()) throw Error('Please check your settings.')
     const v = values()
     if (v.timezone && v.timezone !== 'local') {
@@ -355,6 +414,7 @@ export function connections({ send, save, refresh, current, notify, protect, ope
         .catch((error) => {
           if (id === generation) notify(error, true)
         }),
+      phone.sync().catch((error) => notify(error, true)),
       bridge.sync().catch((error) => notify(error, true)),
       navigator.mediaDevices?.enumerateDevices().then((devices) => {
         if (generation !== id) return
@@ -438,6 +498,7 @@ export function connections({ send, save, refresh, current, notify, protect, ope
   $('#preferences').oninput = (e) => {
     // Bridge permissions are session controls. The YOLO opt-in is a saved preference.
     if (e.target.closest('#client-access') && e.target.id !== 'client_yolo') return
+    if (['mic', 'direct_mic', 'voice'].includes(e.target.id)) resetCheck()
     provider.input(e.target)
     changed()
   }
@@ -451,6 +512,8 @@ export function connections({ send, save, refresh, current, notify, protect, ope
   root.onclick = (e) => {
     const el = e.target.closest('button')
     if (!el) return
+    if (el === checkButton) return
+    if (check.test) check.stop()
     const { panel: name, login, key, permission, action } = el.dataset
     if (name) return panel(name)
     if (action === 'licenses')
@@ -517,5 +580,5 @@ export function connections({ send, save, refresh, current, notify, protect, ope
       if (action === 'quit') await send('quit')
     })
   }
-  return { render, probe, panel, stopPreview: library.stop, dirty: () => dirty }
+  return { render, probe, panel, stopPreview: () => { check.stop(); library.stop(); phone.conceal() }, dirty: () => dirty }
 }

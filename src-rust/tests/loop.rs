@@ -15,6 +15,8 @@ use tokio::time::{sleep, Duration};
 #[derive(Default)]
 struct TestWindow {
     writes: AtomicUsize,
+    interrupt_scan: std::sync::Mutex<Option<Arc<Interlock>>>,
+    chrome: bool,
     moved: AtomicBool,
     external: bool,
     stale: bool,
@@ -65,7 +67,12 @@ impl DesktopDriver for TestWindow {
             window: WindowInfo {
                 id: 6,
                 pid: 17,
-                app: "Notes".into(),
+                app: if self.chrome {
+                    "Google Chrome"
+                } else {
+                    "Notes"
+                }
+                .into(),
                 title: "Weekly".into(),
                 bounds: Rect {
                     x: 0.,
@@ -170,21 +177,82 @@ impl DesktopDriver for TestWindow {
                 ..Default::default()
             });
         }
+        // Deliver a real interlock event after taking the snapshot, before
+        // the engine receives it. Never rely on timing a mouse movement.
+        if let Some(lock) = self.interrupt_scan.lock().unwrap().take() {
+            lock.event(false);
+        }
         Ok(f)
     }
+    fn chrome_close_target(
+        &self,
+        _: &WindowInfo,
+        title: &str,
+    ) -> Result<reflexdesk::platform::ChromeClose> {
+        ensure!(
+            self.chrome && title == "Example Domain" && !self.duplicate,
+            "Missing or duplicate title"
+        );
+        Ok(reflexdesk::platform::ChromeClose {
+            tab: 18,
+            ids: vec![7, 18, 32],
+            rect: Rect {
+                x: 350.,
+                y: 15.,
+                w: 20.,
+                h: 20.,
+            },
+        })
+    }
+    fn press_chrome_close(
+        &self,
+        w: &WindowInfo,
+        title: &str,
+        expected: &reflexdesk::platform::ChromeClose,
+        l: &Interlock,
+        t: u64,
+    ) -> Result<()> {
+        ensure!(
+            l.live(t)
+                && !self.moved.load(SeqCst)
+                && self.chrome_close_target(w, title)? == *expected,
+            "Stale tab"
+        );
+        self.writes.fetch_add(1, SeqCst);
+        Ok(())
+    }
+    fn browser_tab_ids(&self, _: &WindowInfo) -> Result<Vec<u64>> {
+        ensure!(self.chrome, "No tab strip");
+        Ok(if self.stale { vec![7, 18] } else { vec![7, 32] })
+    }
     fn dispatch(&self, _: &WindowInfo, _: &Action, l: &Interlock, t: u64) -> Result<()> {
+        ensure!(!self.chrome, "No generic input for a named tab");
         ensure!(l.live(t), "Stopped");
         self.writes.fetch_add(1, SeqCst);
         Ok(())
     }
 }
 struct Decisions {
+    classifying: tokio::sync::Notify,
     calls: AtomicUsize,
     delay: u64,
     escalate: bool,
 }
 #[async_trait]
 impl Brain for Decisions {
+    async fn understand(
+        &self,
+        _: &Session<'_>,
+        goal: &str,
+        _: &reflexdesk::workflow::PlanningContext,
+    ) -> Option<Understood> {
+        if goal == "Find my weekly metrics" {
+            self.classifying.notify_one();
+            std::future::pending().await
+        } else {
+            None
+        }
+    }
     async fn route(
         &self,
         _: &Session<'_>,
@@ -239,6 +307,7 @@ impl Lab {
         let temp = tempfile::tempdir().unwrap();
         let d = Arc::new(win);
         let b = Arc::new(Decisions {
+            classifying: Default::default(),
             calls: AtomicUsize::new(0),
             delay,
             escalate,
@@ -284,6 +353,59 @@ impl Lab {
         self.d.writes.load(SeqCst)
     }
 }
+#[tokio::test]
+async fn stopping_during_classification_prevents_a_late_desktop_task() {
+    for escape in [false, true] {
+        let lab = Lab::new(Default::default(), 0, false);
+        *lab.rt.mode.lock().unwrap() = Mode::Yolo;
+        let rt = lab.rt.clone();
+        let task = tokio::spawn(async move {
+            rt.run(
+                "classify".into(),
+                "Find my weekly metrics".into(),
+                Origin::Local,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), lab.b.classifying.notified())
+            .await
+            .unwrap();
+        if escape {
+            lab.rt.lock.input(true, 100);
+            lab.rt.lock.input(true, 300);
+        } else {
+            lab.rt.stop();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "Stopped");
+        assert_eq!(lab.rt.lock.state(), "idle");
+        assert_eq!(lab.count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn opting_into_routine_client_actions_never_authorizes_a_send() {
+    let lab = Lab::new(
+        TestWindow {
+            external: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    lab.rt.prefs.write().unwrap().client_yolo = true;
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let job = lab.start(Origin::Mcp);
+    let review = lab.pending().await;
+    assert_eq!(lab.count(), 0);
+    lab.rt.respond(&review.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert_eq!(lab.count(), 0);
+}
+
 #[tokio::test]
 async fn yolo_skips_local_and_voice_review_but_never_the_client_card() {
     for origin in [Origin::Local, Origin::Voice, Origin::Mcp] {
@@ -550,6 +672,52 @@ async fn approval_is_single_use_and_bound_to_action() {
     assert!(lab.start(Origin::Local).await.unwrap().is_err());
     assert_eq!(lab.count(), 1)
 }
+async fn interrupt_after_approval(rt: &Runtime, device: &TestWindow, card: Review) {
+    *device.interrupt_scan.lock().unwrap() = Some(rt.lock.clone());
+    rt.respond(&card.nonce, true).unwrap();
+    for _ in 0..200 {
+        if device.interrupt_scan.lock().unwrap().is_none() {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    sleep(Duration::from_millis(30)).await;
+    assert_eq!(device.writes.load(SeqCst), 0);
+    assert_eq!(rt.lock.state(), "paused");
+    assert!(rt.respond(&card.nonce, true).is_err());
+}
+
+#[tokio::test]
+async fn interrupted_approval_waits_for_resume_and_rechecks_the_target() {
+    for change in ["same", "moved", "stop"] {
+        let lab = Lab::new(
+            TestWindow {
+                external: true,
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        let job = lab.start(Origin::Local);
+        interrupt_after_approval(&lab.rt, &lab.d, lab.pending().await).await;
+        assert!(!job.is_finished());
+        if change == "stop" {
+            lab.rt.lock.input(true, 100);
+            lab.rt.lock.input(true, 220);
+            assert!(!lab.rt.resume());
+        } else {
+            lab.d.moved.store(change == "moved", SeqCst);
+            assert!(lab.rt.resume());
+        }
+        let result = tokio::time::timeout(Duration::from_secs(4), job)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.is_ok(), change == "same", "{change}: {result:?}");
+        assert_eq!(lab.count(), usize::from(change == "same"));
+    }
+}
+
 #[tokio::test]
 async fn moved_target_discards_approval() {
     let lab = Lab::new(
@@ -807,6 +975,19 @@ async fn browser_guard_only_stops_matching_desktop_requests() {
             .unwrap();
         assert_eq!(resp["error"]["code"], -32602);
     }
+    for (auth, expected) in [(&bridge.guard[..], 204), ("invalid", 401)] {
+        assert_eq!(
+            post("guard")
+                .bearer_auth(auth)
+                .json(&json!({"check":true}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            expected
+        );
+    }
+    assert_eq!(lab.rt.lock.emergencies(), 0);
     let stop = json!({"blocked":true,"title":"Weekly"});
     assert_eq!(
         post("guard")
@@ -1521,3 +1702,120 @@ async fn connected_clients_cannot_reach_memory_however_the_request_is_capitalize
         );
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn named_chrome_tab_is_a_literal_desktop_request() {
+    for goal in [
+        "Close the Example Domain tab in Chrome",
+        "Could you close the OpenAI Research and Development tab in Google Chrome?",
+        "In Chrome, close the Example Domain tab.",
+    ] {
+        let p = preview::preview(goal, Default::default());
+        assert_eq!(p.route, "browser.close_named_tab");
+        assert!(p.deterministic && p.reads_screen);
+    }
+    for goal in [
+        "Don't close the Example Domain tab in Chrome",
+        "How do I close the Example Domain tab in Chrome?",
+        "Close the Example Domain tab in Chrome and open Notes",
+        "Close the tabs you just opened",
+        "Close the Example Domain tab in Safari",
+        "Close the current tab in Chrome",
+    ] {
+        assert_ne!(
+            preview::preview(goal, Default::default()).route,
+            "browser.close_named_tab"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn named_chrome_tab_verifies_identity_and_never_retries() {
+    let goal = "Close the Example Domain tab in Chrome";
+    for (origin, duplicate, malicious, stale, expected_writes) in [
+        (Origin::Voice, false, false, false, 1),
+        (Origin::Local, false, false, false, 1),
+        (Origin::Local, true, false, false, 0),
+        (Origin::Voice, false, true, false, 0),
+        (Origin::Local, false, false, true, 1),
+        (Origin::Mcp, false, false, false, 0),
+    ] {
+        let lab = Lab::new(
+            TestWindow {
+                chrome: true,
+                duplicate,
+                malicious,
+                stale,
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = lab.rt.run("close".into(), goal.into(), origin).await;
+        assert_eq!(lab.count(), expected_writes);
+        assert_eq!(lab.b.calls.load(SeqCst), 0);
+        if expected_writes == 1 && !stale {
+            assert_eq!(result.unwrap()["verified"], true);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn named_chrome_tab_does_not_inherit_an_approval_after_a_change() {
+    let lab = Lab::new(
+        TestWindow {
+            chrome: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    let rt = lab.rt.clone();
+    let task = tokio::spawn(async move {
+        rt.run(
+            "req".into(),
+            "Close the Example Domain tab in Chrome".into(),
+            Origin::Local,
+        )
+        .await
+    });
+    let review = lab.pending().await;
+    assert!(review.label.contains("Example Domain"));
+    assert_eq!(lab.count(), 0);
+    lab.d.moved.store(true, SeqCst);
+    lab.rt.respond(&review.nonce, true).unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(lab.count(), 0);
+}
+
+#[tokio::test]
+#[ignore = "uses the real 45-second approval window"]
+async fn a_paused_approval_expires_without_sending_input() {
+    let lab = Lab::new(
+        TestWindow {
+            external: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    let job = lab.start(Origin::Local);
+    interrupt_after_approval(&lab.rt, &lab.d, lab.pending().await).await;
+    let error = tokio::time::timeout(Duration::from_secs(REVIEW_TTL + 5), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("Approval expired"), "{error}");
+    assert!(!lab.rt.resume());
+    assert_eq!(lab.count(), 0);
+}
+
+#[path = "loop/phone.rs"]
+mod phone;

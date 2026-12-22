@@ -106,6 +106,9 @@ async fn shield(State(link): State<Link>, h: HeaderMap, Json(data): Json<Value>)
     if !authorized(&h, &link.guard, link.port, true) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if data == json!({"check":true}) {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     let title = data["title"].as_str().unwrap_or_default();
     if title.trim().is_empty()
         || title.len() > 500

@@ -14,11 +14,14 @@ test('Parallel installers generate identical assets and cannot overwrite another
   )
   t.after(() => Promise.all(stages.map((dir) => rm(dir, { recursive: true, force: true }))))
   const build = (dir) => run(process.execPath, [resolve('scripts/build.mjs'), '--stage', dir])
-  const hashes = async (dir) => {
-    const base = join(dir, 'dist')
+  const hashes = async (dir) => Promise.all(['dist', 'phone-dist'].map(async (folder) => {
+    const base = join(dir, folder)
     const names = (await readdir(base)).sort()
-    assert(names.includes('index.html') && names.includes('app.js') && names.includes('input-worklet.js'))
-    assert(names.some((name) => /^part-[A-Z0-9]+\.js$/.test(name)))
+    if (folder === 'phone-dist') assert.deepEqual(names, ['app.js', 'fonts.txt', 'index.html', 'style.css'])
+    else {
+      assert(names.includes('index.html') && names.includes('app.js') && names.includes('input-worklet.js'))
+      assert(names.some((name) => /^part-[A-Z0-9]+\.js$/.test(name)))
+    }
     return Promise.all(
       names.map(async (name) => [
         name,
@@ -27,7 +30,7 @@ test('Parallel installers generate identical assets and cannot overwrite another
           .digest('hex'),
       ]),
     )
-  }
+  }))
   await Promise.all(stages.map(build))
   const [first, second] = await Promise.all(stages.map(hashes))
   assert.deepEqual(first, second)

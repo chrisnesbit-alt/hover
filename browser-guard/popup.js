@@ -20,6 +20,21 @@ document.querySelector('form').onsubmit = async (e) => {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
     if (!tab?.id || !/^https?:/.test(tab.url)) throw Error()
+    const [port, secret] = pair.split(':')
+    const response = await fetch('http://127.0.0.1:' + port + '/guard', {
+      method: 'POST',
+      redirect: 'error',
+      cache: 'no-store',
+      credentials: 'omit',
+      signal: AbortSignal.timeout(3000),
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secret },
+      body: JSON.stringify({ check: true }),
+    }).catch(() => null)
+    if (response?.status !== 204) {
+      output.dataset.stop = 'true'
+      output.textContent = 'Could not connect. Open Hover 0.9.0 or later and copy the current guard code.'
+      return
+    }
     const previous = (await chrome.storage.session.get('pair')).pair
     await chrome.storage.session.set({ pair })
     const [reply] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['watch.js'] })

@@ -468,6 +468,14 @@ pub fn parse(input: &str) -> Option<Navigation> {
     }
     let open = OPEN.captures(&q);
     let raw = open.as_ref().map(|m| m[1].trim()).unwrap_or(&q);
+    // Never turn a bare filename into a network destination. An explicit
+    // scheme still allows a site whose suffix doubles as a file extension.
+    static FILE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^[^/:?#]+\.(?:zip|mov|pdf|xlsx?|docx?|pptx?|csv|txt|rtf|json|png|jpe?g|gif|webp|dmg|exe|msi|tar|gz|rar|pages|key|numbers)$").unwrap()
+    });
+    if FILE_NAME.is_match(raw) {
+        return None;
+    }
     if raw.starts_with("https://") || raw.starts_with("http://") || DOMAIN.is_match(raw) {
         if raw.contains(char::is_whitespace) {
             return None;
@@ -644,6 +652,21 @@ pub fn same_page(expected: &str, actual: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_filenames_are_not_domains() {
+        for name in ["budget.xlsx", "notes.txt", "invoice.zip", "draft.PDF"] {
+            assert!(parse(&format!("open {name}")).is_none());
+        }
+        assert_eq!(
+            parse("open example.com").unwrap().target(),
+            "https://example.com"
+        );
+        assert_eq!(
+            parse("open https://invoice.zip").unwrap().target(),
+            "https://invoice.zip"
+        );
+    }
 
     #[test]
     fn spoken_domains_preserve_search_text() {

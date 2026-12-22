@@ -174,7 +174,14 @@ pub(crate) fn command(input: &str) -> &str {
         .trim_end();
     let line = LEAD.find(raw).map_or(raw, |m| &raw[m.end()..]);
     if line.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("go "))
-        && !line[3..].to_ascii_lowercase().starts_with("to ")
+        && !matches!(
+            line[3..]
+                .split_whitespace()
+                .next()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("to" | "back" | "forward")
+        )
     {
         line[3..].trim_start()
     } else {
@@ -508,6 +515,14 @@ mod procedure_tests {
                 ..
             })
         ));
+        for (request, expected) in [("go back", "back"), ("please go forward", "forward")] {
+            assert!(matches!(direct_shortcut(request),
+                Some(DirectShortcut::Key { key, browser_only: true, .. }) if key == expected));
+        }
+        assert_eq!(
+            system_canonical("go back to light mode").as_deref(),
+            Some("dark mode off")
+        );
         assert!(direct_shortcut("delete all files").is_none());
         for cmd in [
             "I said don't unmute",

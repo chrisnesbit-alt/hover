@@ -260,6 +260,8 @@ impl CodexPreset {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Prefs {
+    #[serde(skip)]
+    pub recovery: bool,
     pub vessel: Vessel,
     pub voice: Speech,
     pub reflex: bool,
@@ -294,6 +296,7 @@ pub struct Prefs {
     pub duplex_voice: String,
     pub mic: String,
     pub direct_mic: bool,
+    pub start_muted: bool,
     pub onboarded: bool,
     pub control_mode: crate::model::Mode,
     pub workspace: bool,
@@ -306,6 +309,7 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            recovery: false,
             vessel: Vessel::Gemini,
             voice: Speech::Fish,
             reflex: true,
@@ -339,6 +343,7 @@ impl Default for Prefs {
             duplex_voice: "Fola".into(),
             mic: String::new(),
             direct_mic: false,
+            start_muted: false,
             onboarded: false,
             control_mode: crate::model::Mode::Drive,
             workspace: false,
@@ -891,6 +896,34 @@ impl Keys {
         Self::for_prefs(true, p)
     }
 }
+fn parse_saved(data: &[u8]) -> Option<Prefs> {
+    serde_json::from_slice::<Prefs>(data)
+        .ok()
+        .filter(|p| p.validate().is_ok())
+}
+
+fn saved_prefs(dir: &Path) -> Option<Prefs> {
+    match fs::read(dir.join("settings.json")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Ok(data) => {
+            if let Some(p) = parse_saved(&data) {
+                return Some(p);
+            }
+        }
+        Err(_) => {}
+    }
+    // Existing settings may have explicitly disabled every cloud service.
+    // Never treat a corrupt or newer profile as permission to use API keys.
+    Some(Prefs {
+        recovery: true,
+        local_only: true,
+        vessel: Vessel::Local,
+        reflex: false,
+        voice: Speech::Text,
+        ..Default::default()
+    })
+}
+
 pub fn save_prefs(dir: &Path, p: &Prefs, keys: &Keys) -> Result<()> {
     p.validate()?;
     private_dir(dir)?;
@@ -901,16 +934,25 @@ pub fn save_prefs(dir: &Path, p: &Prefs, keys: &Keys) -> Result<()> {
     );
     let tmp = tempfile::NamedTempFile::new_in(dir)?;
     fs::write(tmp.path(), data)?;
-    tmp.persist(dir.join("settings.json"))?;
+    let path = dir.join("settings.json");
+    match fs::read(&path) {
+        Ok(original) if parse_saved(&original).is_none() => {
+            let backup = tempfile::Builder::new()
+                .prefix("settings-recovery-")
+                .suffix(".json")
+                .tempfile_in(dir)?;
+            fs::write(backup.path(), original)?;
+            backup.keep()?;
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    tmp.persist(path)?;
     crate::guard::set_incognito_shield(p.incognito_shield);
     Ok(())
 }
 pub fn load_prefs_and_keys(dir: &Path, use_vault: bool) -> (Prefs, Keys) {
-    if let Some(p) = fs::read(dir.join("settings.json"))
-        .ok()
-        .and_then(|s| serde_json::from_slice::<Prefs>(&s).ok())
-        .filter(|p| p.validate().is_ok())
-    {
+    if let Some(p) = saved_prefs(dir) {
         crate::guard::set_incognito_shield(p.incognito_shield);
         let keys = Keys::for_prefs(use_vault, &p).unwrap_or_else(|_| Keys::load(use_vault));
         return (p, keys);
@@ -921,56 +963,52 @@ pub fn load_prefs_and_keys(dir: &Path, use_vault: bool) -> (Prefs, Keys) {
     (prefs, keys)
 }
 pub fn load_prefs(dir: &Path, keys: &Keys) -> Prefs {
-    fs::read(dir.join("settings.json"))
-        .ok()
-        .and_then(|s| serde_json::from_slice::<Prefs>(&s).ok())
-        .filter(|p| p.validate().is_ok())
-        .unwrap_or_else(|| {
-            let mut p = Prefs {
-                local_url: keys.local_base.to_string(),
-                ..Default::default()
+    saved_prefs(dir).unwrap_or_else(|| {
+        let mut p = Prefs {
+            local_url: keys.local_base.to_string(),
+            ..Default::default()
+        };
+        if !keys.present("google") {
+            // Explicit API keys come first, then installed subscription
+            // CLIs, then a local model server. Hover never reads another
+            // tool's credential files.
+            if keys.present("openai") {
+                p.vessel = Vessel::Openai;
+            } else if keys.present("anthropic") {
+                p.vessel = Vessel::Anthropic;
+            } else if keys.present("openrouter") {
+                p.vessel = Vessel::Compatible;
+                p.compatible_url = ROUTER_BASE.into();
+                p.compatible_protocol = Protocol::Chat;
+            } else if keys.present("compatible") {
+                p.vessel = Vessel::Compatible;
+            } else if keys.present("local") {
+                // Selection does not grant permission to send the key.
+                p.vessel = Vessel::Local;
+            } else if keys.present("claude") {
+                p.claude_use_token = true;
+                p.vessel = Vessel::Claude;
+            } else if crate::providers::executable("codex").is_some() {
+                p.vessel = Vessel::Codex;
+            } else if crate::providers::executable("claude").is_some() {
+                p.vessel = Vessel::Claude;
+            } else {
+                p.vessel = Vessel::Local;
+            }
+        }
+        if !keys.present("fish") {
+            p.voice = if keys.present("google") {
+                Speech::Gemini
+            } else {
+                Speech::Text
             };
-            if !keys.present("google") {
-                // Explicit API keys come first, then installed subscription
-                // CLIs, then a local model server. Hover never reads another
-                // tool's credential files.
-                if keys.present("openai") {
-                    p.vessel = Vessel::Openai;
-                } else if keys.present("anthropic") {
-                    p.vessel = Vessel::Anthropic;
-                } else if keys.present("openrouter") {
-                    p.vessel = Vessel::Compatible;
-                    p.compatible_url = ROUTER_BASE.into();
-                    p.compatible_protocol = Protocol::Chat;
-                } else if keys.present("compatible") {
-                    p.vessel = Vessel::Compatible;
-                } else if keys.present("local") {
-                    // Selection does not grant permission to send the key.
-                    p.vessel = Vessel::Local;
-                } else if keys.present("claude") {
-                    p.claude_use_token = true;
-                    p.vessel = Vessel::Claude;
-                } else if crate::providers::executable("codex").is_some() {
-                    p.vessel = Vessel::Codex;
-                } else if crate::providers::executable("claude").is_some() {
-                    p.vessel = Vessel::Claude;
-                } else {
-                    p.vessel = Vessel::Local;
-                }
-            }
-            if !keys.present("fish") {
-                p.voice = if keys.present("google") {
-                    Speech::Gemini
-                } else {
-                    Speech::Text
-                };
-            } else if keys.agent.is_empty() {
-                // Live 3 needs a private Fish Agent to be set up first.
-                // Realtime works with the key alone.
-                p.voice = Speech::FishRealtime;
-            }
-            p
-        })
+        } else if keys.agent.is_empty() {
+            // Live 3 needs a private Fish Agent to be set up first.
+            // Realtime works with the key alone.
+            p.voice = Speech::FishRealtime;
+        }
+        p
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -1164,6 +1202,7 @@ mod tests {
         assert!(p.screen && !p.reflex && p.onboarded);
         assert!(!p.proactive_video);
         assert_eq!(p.voice, Speech::Gemini);
+        assert!(!p.start_muted);
         assert_eq!(p.local_protocol, Protocol::Chat);
     }
     #[test]
@@ -1225,6 +1264,41 @@ mod tests {
             assert!(valid_model(name))
         }
     }
+    #[test]
+    fn unreadable_settings_keep_cloud_services_off_and_preserve_the_original() {
+        for data in [
+            r#"{"local_only":true,"future_field":true}"#,
+            "{",
+            r#"{"local_only":true,"reflex":true}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("settings.json");
+            fs::write(&file, data).unwrap();
+            let keys = Keys {
+                values: Arc::new(HashMap::from([("google".into(), "test-key".into())])),
+                ..Default::default()
+            };
+            let p = load_prefs(dir.path(), &keys);
+            assert!(p.recovery && p.local_only && !p.reflex && !p.screen);
+            assert_eq!(p.voice, Speech::Text);
+            assert_eq!(p.vessel, Vessel::Local);
+            assert_eq!(fs::read_to_string(&file).unwrap(), data);
+            save_prefs(dir.path(), &p, &keys).unwrap();
+            let restored = load_prefs(dir.path(), &keys);
+            assert!(!restored.recovery && restored.local_only);
+            let backup = fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .find(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("settings-recovery-")
+                })
+                .unwrap();
+            assert_eq!(fs::read_to_string(backup.path()).unwrap(), data);
+        }
+    }
+
     #[test]
     fn first_run_picks_an_explicit_api_key_before_falling_back() {
         let dir = tempfile::tempdir().unwrap();

@@ -51,7 +51,9 @@ test('A missing or malformed Omarchy palette changes no colours', () => {
 })
 
 test('Interface colours are drawn from the theme roles', async () => {
-  const css = await readFile(new URL('../public/app.css', import.meta.url), 'utf8')
+  const css = (await Promise.all(['theme.css', 'app.css', 'phone/style.css'].map(
+    (name) => readFile(new URL('../public/' + name, import.meta.url), 'utf8'),
+  ))).join('\n')
   const themed = css.replace(/:root(\[data-theme='dark'\])? \{[^}]*--theme-scheme[^}]*\}/g, '')
   const fixed = /\.iris|voice-channel|voice-output|\.resting|\.rest-fold/
   const literals = []

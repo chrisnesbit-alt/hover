@@ -393,6 +393,14 @@ pub(crate) fn map_normalized_point(bounds: Rect, nx: f64, ny: f64) -> Result<(f6
     Ok((gx, gy))
 }
 
+/// Only local tab identities and button geometry leave the native lookup.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub struct ChromeClose {
+    pub tab: u64,
+    pub ids: Vec<u64>,
+    pub rect: Rect,
+}
+
 pub trait DesktopDriver: Send + Sync + 'static {
     /// What this driver can do. Test drivers override it to model another host.
     fn supports(&self) -> Capabilities {
@@ -473,6 +481,19 @@ pub trait DesktopDriver: Send + Sync + 'static {
     }
     fn browser_page_on(&self, _display: u32) -> Result<Option<BrowserPage>> {
         Ok(None)
+    }
+    fn chrome_close_target(&self, _window: &WindowInfo, _title: &str) -> Result<ChromeClose> {
+        anyhow::bail!("Named Chrome tab controls require macOS")
+    }
+    fn press_chrome_close(
+        &self,
+        _window: &WindowInfo,
+        _title: &str,
+        _expected: &ChromeClose,
+        _lock: &Interlock,
+        _ticket: u64,
+    ) -> Result<()> {
+        anyhow::bail!("Named Chrome tab controls require macOS")
     }
     fn browser_tab_ids(&self, window: &WindowInfo) -> Result<Vec<u64>> {
         let page = self
@@ -701,11 +722,59 @@ pub fn grid(f: &mut Frame) {
     f.source.push_str(" + grid");
 }
 
+// Only resolve known app names. Passing arbitrary stems to ShellExecute
+// would also make command-line utilities available as desktop apps.
+#[cfg(any(windows, test))]
+fn windows_executable(app: &str) -> Result<String> {
+    let lower = app.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let name = match stem {
+        "google chrome" | "chrome" => "chrome",
+        "microsoft edge" | "edge" | "msedge" => "msedge",
+        "brave browser" | "brave" => "brave",
+        "mozilla firefox" | "firefox" => "firefox",
+        "calculator" | "calc" => "calc",
+        "file explorer" | "explorer" => "explorer",
+        "vs code" | "visual studio code" | "code" => "code",
+        "word" | "microsoft word" | "winword" => "winword",
+        "microsoft excel" | "excel" => "excel",
+        "microsoft powerpoint" | "powerpoint" | "powerpnt" => "powerpnt",
+        "microsoft outlook" | "outlook" => "outlook",
+        "paint" | "mspaint" => "mspaint",
+        "zoom.us" | "zoom" => "zoom",
+        "safari" => anyhow::bail!("Safari is unavailable on Windows. Choose an installed browser."),
+        "arc" | "chromium" | "opera" | "vivaldi" | "zen" | "notepad" | "spotify" | "slack"
+        | "discord" | "cursor" | "notion" | "obsidian" | "figma" | "linear" | "claude"
+        | "chatgpt" | "whatsapp" | "telegram" | "vlc" | "capcut" | "teams" | "onenote"
+        | "antigravity" => stem,
+        _ => anyhow::bail!(
+            "Open this app manually. Hover only launches recognized Windows applications."
+        ),
+    };
+    Ok(format!("{name}.exe"))
+}
+
 #[cfg(test)]
 mod window_rules {
     use super::*;
     fn r(x: f64, y: f64, w: f64, h: f64) -> Rect {
         Rect { x, y, w, h }
+    }
+    #[test]
+    fn windows_launches_only_recognized_applications() {
+        for blocked in [
+            "logoff",
+            "shutdown.exe",
+            "rundll32",
+            "cmd",
+            "unknown",
+            "calc.exe.exe",
+        ] {
+            assert!(windows_executable(blocked).is_err());
+        }
+        assert_eq!(windows_executable("Google Chrome").unwrap(), "chrome.exe");
+        assert_eq!(windows_executable("Calculator").unwrap(), "calc.exe");
+        assert_eq!(windows_executable("Notepad.EXE").unwrap(), "notepad.exe");
     }
     #[test]
     fn a_maximized_window_with_an_invisible_frame_is_still_captured() {

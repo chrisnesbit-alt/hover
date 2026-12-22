@@ -1,0 +1,87 @@
+@font-face {
+  font-family: Newsreader;
+  font-style: normal;
+  font-weight: 200 800;
+  font-display: swap;
+  src: url(./display-normal.woff2) format('woff2');
+}
+@font-face {
+  font-family: Newsreader;
+  font-style: italic;
+  font-weight: 200 800;
+  font-display: swap;
+  src: url(./display-italic.woff2) format('woff2');
+}
+@font-face {
+  font-family: Geist;
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  src: url(./geist.woff2) format('woff2');
+}
+@font-face {
+  font-family: GeistMono;
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  src: url(./geist-mono.woff2) format('woff2');
+}
+/* Apply the whole palette in one frame when the appearance changes. */
+:root.changing-theme * { transition: none !important; }
+:root {
+  --theme-scheme: light;
+  --theme-background: #ffffff;
+  --theme-foreground: #09101d;
+  --theme-shadow: #000000;
+  --theme-accent: #2468b5;
+  --theme-red: #b53226;
+  --theme-green: #27836c;
+  --theme-yellow: #e6c17c;
+  --theme-orange: #f96b1a;
+  --theme-magenta: #a78bfa;
+  --theme-cyan: #38bdf8;
+}
+:root[data-theme='dark'] {
+  --theme-scheme: dark;
+  --theme-background: #0f1622;
+  --theme-foreground: #eef3fa;
+  --theme-accent: #6aa5ee;
+  --theme-red: #f0796d;
+  --theme-green: #4cc3a0;
+  --theme-yellow: #e9c47e;
+  --theme-orange: #ff8b4d;
+  --theme-magenta: #b7a1ff;
+  --theme-cyan: #5ccff8;
+}
+:root {
+  font:
+    14px/1.45 -apple-system,
+    BlinkMacSystemFont,
+    Geist,
+    'Segoe UI',
+    sans-serif;
+  color-scheme: var(--theme-scheme);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  --display: Newsreader, Georgia, serif;
+  --mono: GeistMono, ui-monospace, monospace;
+  --night: color-mix(in oklab, var(--theme-foreground) 2%, var(--theme-background));
+  --panel: var(--theme-background);
+  --panel-hi: color-mix(in oklab, var(--theme-foreground) 3%, var(--theme-background));
+  --raised: color-mix(in oklab, var(--theme-accent) 11%, var(--theme-background));
+  --accent: color-mix(in oklab, var(--theme-accent) 85%, color-mix(in oklab, var(--theme-foreground) 95%, var(--theme-background)));
+  --accent-low: color-mix(in oklab, var(--theme-accent) 75%, color-mix(in oklab, var(--theme-foreground) 70%, var(--theme-background)));
+  --ink: color-mix(in oklab, var(--theme-accent) 16%, color-mix(in oklab, var(--theme-foreground) 95%, var(--theme-background)));
+  --muted: color-mix(in oklab, var(--theme-accent) 18%, color-mix(in oklab, var(--theme-foreground) 65%, var(--theme-background)));
+  --dim: color-mix(in oklab, var(--theme-accent) 14%, color-mix(in oklab, var(--theme-foreground) 58%, var(--theme-background)));
+  --line: color-mix(in oklab, color-mix(in oklab, var(--theme-accent) 53%, color-mix(in oklab, var(--theme-foreground) 85%, var(--theme-background))) 8.2%, transparent);
+  --line-hi: color-mix(in oklab, color-mix(in oklab, var(--theme-accent) 53%, color-mix(in oklab, var(--theme-foreground) 85%, var(--theme-background))) 14.5%, transparent);
+  --red: color-mix(in oklab, var(--theme-red) 90%, color-mix(in oklab, var(--theme-foreground) 70%, var(--theme-background)));
+  --ice: color-mix(in oklab, var(--theme-accent) 68%, color-mix(in oklab, var(--theme-foreground) 65%, var(--theme-background)));
+  --success: color-mix(in oklab, var(--theme-green) 75%, var(--theme-foreground));
+  --primary-fill: color-mix(in oklab, var(--theme-accent) 46%, color-mix(in oklab, var(--theme-foreground) 98%, var(--theme-background)));
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  color: var(--ink);
+  background: transparent;
+}

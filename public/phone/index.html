@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hover companion</title>
+    <link rel="icon" href="/brand.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <img src="/brand.svg" alt="" width="40" height="40" />Hover <span>Phone companion</span>
+      </header>
+      <section id="pair">
+        <h1>Pair your phone</h1>
+        <p>
+          On your computer, open Hover and go to
+          <strong>Connections › Integrations › Phone companion</strong>. Choose
+          <strong>Show code</strong>.
+        </p>
+        <form id="login" autocomplete="off">
+          <label for="code">One-time code</label>
+          <input
+            id="code"
+            placeholder="XXXX XXXX XXXX"
+            type="password"
+            autocomplete="off"
+            autocapitalize="characters"
+            maxlength="14"
+            required
+            spellcheck="false"
+          />
+          <button class="primary">Pair with Hover</button>
+        </form>
+        <p>The code expires in five minutes. Enter it only on your own private link.</p>
+      </section>
+      <section id="remote" hidden>
+        <div id="status" role="status">Connected</div>
+        <h1>Request a click</h1>
+        <p>
+          Type or dictate the exact name of a button in the active window. Approve the click on your
+          computer.
+        </p>
+        <form id="request" autocomplete="off">
+          <label for="label">Button name</label>
+          <input
+            id="label"
+            maxlength="80"
+            placeholder="Refresh"
+            required
+            autocomplete="off"
+            enterkeyhint="send"
+          />
+          <button class="primary" id="send">Send request</button>
+        </form>
+        <button class="soft danger" id="stop" hidden>Stop request</button>
+        <p>
+          Keep this tab open. Hover shares request status only. Sessions end after 30 minutes or 30
+          seconds offline.
+        </p>
+        <button class="soft" id="end">Disconnect</button>
+      </section>
+      <section id="closed" hidden>
+        <h1>Session ended</h1>
+        <p>Stop the private link on your computer. Pair again from Hover to start a new session.</p>
+      </section>
+      <p id="error" role="alert"></p>
+      <footer><a href="/fonts.txt" target="_blank" rel="noopener noreferrer">Font licenses</a></footer>
+    </main>
+  </body>
+</html>

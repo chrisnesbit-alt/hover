@@ -13,8 +13,11 @@
       let node
       while ((node = walker.nextNode())) {
         if (size >= 2000000) return
-        if (node.nodeType === Node.ELEMENT_NODE && node.shadowRoot) walk(node.shadowRoot)
-        const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement
+        if (node.nodeType === Node.ELEMENT_NODE && node.shadowRoot) {
+          observer.observe(node.shadowRoot, options)
+          walk(node.shadowRoot)
+        }
+        const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement || root.host
         if (
           !el ||
           el.closest(
@@ -56,6 +59,7 @@
     try {
       delivered = (await chrome.runtime.sendMessage({ type: 'stop', title })) === true
     } catch {}
+    if (!delivered) previous = ''
     if (delivered) {
       sent = Date.now()
       previous = title
@@ -75,16 +79,18 @@
       else run()
     }, 400)
   }
-  new MutationObserver(schedule).observe(document.documentElement, {
+  const observer = new MutationObserver(schedule)
+  const options = {
     childList: true,
     subtree: true,
     characterData: true,
     attributes: true,
     attributeFilter: ['alt', 'title', 'aria-label'],
-  })
+  }
+  observer.observe(document.documentElement, options)
   document.addEventListener('visibilitychange', schedule)
-  setInterval(() => {
-    if (previous) schedule()
-  }, 30000)
+  // Retry failed stop signals and pick up shadow roots added without
+  // a document mutation. Hidden tabs are checked when they become visible.
+  setInterval(schedule, 30000)
   return check(true)
 })()

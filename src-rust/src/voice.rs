@@ -143,6 +143,43 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
             ));
         }
     }
+    if name == "run_desktop_task" {
+        let reason = match message.as_str() {
+            "A different app is covering this control"
+            | "Another window of this app is in front"
+            | "Move the floating controls away from the target"
+            | "Couldn’t verify that the target window would receive input. No input sent." => Some((
+                "desktop_covered",
+                "Hover couldn't verify that the control was clear. Move floating windows away and bring the target to the front.",
+            )),
+            "The target moved or the screen changed. I discarded the action."
+            | "Chrome tabs changed before closing. No input sent."
+            | "Chrome window changed before closing. No input sent." => Some((
+                "desktop_changed",
+                "The target changed before input. Wait for the window to settle.",
+            )),
+            "Untrusted instructions detected"
+            | "I stopped before sharing an untrusted screen or taking another action." => Some((
+                "desktop_untrusted",
+                "Hover stopped because it detected untrusted instructions on screen.",
+            )),
+            "Chrome needs two or more tabs and one exact title with a visible Close button in the front window."
+            | "Bring the Chrome window with the named tab to the front." => Some((
+                "chrome_tab",
+                "Bring Chrome to the front with at least two tabs. Name one exact tab with a visible Close button.",
+            )),
+            "Chrome did not confirm the Close button press. Check the tab strip before retrying."
+            | "Chrome tabs changed unexpectedly. Check the tab strip."
+            | "Chrome did not verify the tab closure. Check for an unsaved-changes dialog." => Some((
+                "chrome_unverified",
+                "Hover could not verify the closure. Check the tabs and any unsaved changes before retrying.",
+            )),
+            _ => None,
+        };
+        if reason.is_some() {
+            return reason;
+        }
+    }
     if message.starts_with("Allow Accessibility for Hover")
         || message.starts_with("Open Desktop setup to allow Accessibility")
     {
@@ -240,6 +277,20 @@ const VOICE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const VOICE_PING_INTERVAL: Duration = Duration::from_secs(25);
 const VOICE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const VOICE_MAX_DURATION: Duration = Duration::from_secs(1800);
+const IDLE_LIMIT: &str = "Voice session closed after 5 minutes of inactivity";
+const CALL_LIMIT: &str = "Voice session reached the 30-minute safety limit";
+
+// Only surface our own messages. Transport errors may contain provider details.
+fn end_message(result: &Result<()>, disconnected: &'static str) -> &'static str {
+    match result {
+        Ok(()) => "Call ended",
+        Err(error) => match error.downcast_ref::<&str>().copied() {
+            Some(IDLE_LIMIT) => IDLE_LIMIT,
+            Some(CALL_LIMIT) => CALL_LIMIT,
+            _ => disconnected,
+        },
+    }
+}
 #[cfg(all(target_os = "macos", feature = "desktop"))]
 mod direct;
 struct Call {
@@ -601,7 +652,9 @@ impl Voice {
                     return Ok(());
                 }
             }
-            if kind == "audio" {
+            // A released hold must end after its final samples. Keep
+            // explicit playback interrupts on the priority channel.
+            if matches!(kind, "audio" | "end") {
                 call.audio.clone().or_else(|| call.send.clone())
             } else {
                 call.send.clone()
@@ -616,7 +669,7 @@ impl Voice {
             "video" => {
                 json!({"realtimeInput":{"video":{"mimeType":"image/jpeg","data":payload}}})
             }
-            "end" => json!({"realtimeInput":{"audioStreamEnd":true}}),
+            "end" | "interrupt" => json!({"realtimeInput":{"audioStreamEnd":true}}),
             // A submitted text request is a complete user turn. The audio
             // transport below the UI remains a real-time stream.
             "text" => {
@@ -1127,10 +1180,10 @@ impl Voice {
                                 biased;
                                 _ = keepalive.tick() => {
                                     if started.elapsed() >= VOICE_MAX_DURATION {
-                                        bail!("Voice session reached the 30-minute safety limit");
+                                        bail!(CALL_LIMIT);
                                     }
                                     if last_activity.elapsed() >= VOICE_IDLE_TIMEOUT {
-                                        bail!("Voice session closed after 5 minutes of inactivity");
+                                        bail!(IDLE_LIMIT);
                                     }
                                     timeout(VOICE_WRITE_TIMEOUT, writer.send(Message::Ping(Vec::new().into())))
                                         .await
@@ -1209,6 +1262,11 @@ impl Voice {
                                     }
                                 }
                                 Some(body) = audio_rx.recv() => {
+                                    // The worklet emits packets even in silence. Only a
+                                    // deliberate release counts as activity on this queue.
+                                    if body["realtimeInput"]["audioStreamEnd"] == true {
+                                        last_activity = tokio::time::Instant::now();
+                                    }
                                     timeout(VOICE_WRITE_TIMEOUT, writer.send(Message::Text(body.to_string().into())))
                                         .await
                                         .context("Voice audio send timed out")??;
@@ -1228,7 +1286,8 @@ impl Voice {
                     rt.event("voice_state", json!({"active":false,"id":session}));
                     rt.event(
                         "voice",
-                        json!({"type":"ended","id":session,"error":result.is_err()}),
+                        json!({"type":"ended","id":session,"error":result.is_err(),
+                               "message":end_message(&result,"Gemini disconnected")}),
                     );
                 });
                 Ok(json!({"id":id}))
@@ -1256,6 +1315,28 @@ mod tests {
             ),
             "browser_source"
         );
+        for (message, expected) in [
+            (
+                "A different app is covering this control",
+                "desktop_covered",
+            ),
+            (
+                "The target moved or the screen changed. I discarded the action.",
+                "desktop_changed",
+            ),
+            ("Untrusted instructions detected", "desktop_untrusted"),
+            (
+                "Bring the Chrome window with the named tab to the front.",
+                "chrome_tab",
+            ),
+        ] {
+            assert_eq!(
+                receipt("run_desktop_task", &Err(anyhow::anyhow!(message))),
+                expected
+            );
+            let unexpected = anyhow::anyhow!("{message} private fixture detail");
+            assert!(access_error("run_desktop_task", &unexpected).is_none());
+        }
         let private = anyhow::anyhow!("A private window blocked the operation");
         assert_eq!(receipt("run_desktop_task", &Err(private)), "stopped");
         let unsupported = anyhow::anyhow!("Screen capture unavailable");
@@ -2004,6 +2085,46 @@ mod tests {
             );
             assert!(!rt.lock.belongs(ticket));
         }
+    }
+    #[tokio::test]
+    async fn release_follows_audio_while_interrupts_use_the_control_queue() {
+        let lab = AudioLab::new();
+        let (id, mut control) = lab.connected();
+        let (tx, mut audio) = mpsc::channel(3);
+        lab.voice.call.lock().unwrap().as_mut().unwrap().audio = Some(tx);
+        for packet in ["YQ==", "Yg=="] {
+            lab.voice.input(&id, "audio", packet).unwrap();
+        }
+        lab.voice.input(&id, "end", "").unwrap();
+        assert!(control.try_recv().is_err());
+        lab.voice.input(&id, "interrupt", "").unwrap();
+        assert_eq!(
+            control.try_recv().unwrap()["realtimeInput"]["audioStreamEnd"],
+            true
+        );
+        for packet in ["YQ==", "Yg=="] {
+            assert_eq!(
+                audio.try_recv().unwrap()["realtimeInput"]["audio"]["data"],
+                packet
+            );
+        }
+        assert_eq!(
+            audio.try_recv().unwrap()["realtimeInput"]["audioStreamEnd"],
+            true
+        );
+    }
+    #[test]
+    fn voice_limits_are_explained_without_exposing_provider_errors() {
+        for limit in [IDLE_LIMIT, CALL_LIMIT] {
+            assert_eq!(
+                end_message(&Err(anyhow::anyhow!(limit)), "Disconnected"),
+                limit
+            );
+        }
+        assert_eq!(
+            end_message(&Err(anyhow::anyhow!("private error")), "Disconnected"),
+            "Disconnected"
+        );
     }
     #[tokio::test]
     async fn full_audio_channel_does_not_block_close_or_stop() {
