@@ -652,7 +652,10 @@ fn live_screen_shield_blocks_vaults_and_incognito_windows() {
         title: "New Incognito Tab".into(),
         ..Default::default()
     };
-    assert_eq!(live_window_shield_reason(&[normal.clone()]), None);
+    assert_eq!(
+        live_window_shield_reason(std::slice::from_ref(&normal)),
+        None
+    );
     assert_eq!(
         live_window_shield_reason(&[normal.clone(), vault.clone()]),
         Some("Password manager visible")
