@@ -424,7 +424,7 @@ fn widget_size(view: &str, content_width: Option<u64>) -> Result<(f64, f64)> {
         "pebble" => (44., 44.),
         "welcome" => (472., 130.),
         "controls" => (472., 232.),
-        "setup" => (472., 204.),
+        "setup" => (472., 246.),
         "expanded" => (472., 368.),
         _ => bail!("Unknown widget size"),
     })

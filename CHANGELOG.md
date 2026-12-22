@@ -12,6 +12,10 @@ All notable changes to Hover are documented here.
 - Live screen sharing sends the picture taken after an action. The one-per-second limit used to discard it. Duplex still accepts one picture per second, so Hover sends it at the first allowed moment.
 - The local voice log records how long each tool took, with separate times for the check, approval, input and look.
 
+### Desktop setup
+- The desktop access button offers **Enable desktop** again when screen access is off, instead of opening only the system permission guide.
+- The setup view is taller and wraps its buttons, so **Guided setup** and **Done** are no longer cut off.
+
 ## [0.9.1] - 2026-12-22
 
 ### Typing on Mac

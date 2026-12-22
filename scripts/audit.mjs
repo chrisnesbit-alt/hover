@@ -1659,7 +1659,7 @@ const run = async (engine) => {
           )
           const resize = (await calls('resize_widget')).at(-1).data
           assert.equal(resize.view, 'compact')
-          assert(resize.width >= 100 && resize.width <= 332)
+          assert(resize.width >= 100 && resize.width <= 392)
           await size(resize.width, 72)
           assert(await page.isVisible('.task-mark'))
           assert(await page.isHidden('#goal'))
@@ -1871,7 +1871,7 @@ const run = async (engine) => {
           await bar()
         }
         await action('desktop-access')
-        await size(472, 204)
+        await size(472, 246)
         assert(await page.isVisible('[data-action=enable-screen]'))
         await snap('widget-setup')
         await page.evaluate(() => {

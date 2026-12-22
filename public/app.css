@@ -3281,7 +3281,7 @@ body:not([data-status='idle']) .sheet .widget-strip :is(.console-link,.widget-co
 .widget-feed > * { flex: none }
 .widget-banner { flex-wrap: wrap }
 .widget-banner > span { flex: 1 1 165px }
-.banner-actions { flex-wrap: wrap }
+.banner-actions { flex-wrap: wrap; flex-shrink: 1; min-width: 0 }
 .widget-feed .feed-step span { min-width: 0; overflow-wrap: anywhere }
 .widget-drawer .feed-msg p { user-select: text; -webkit-user-select: text }
 

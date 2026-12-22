@@ -2286,6 +2286,9 @@ async function init() {
       return
     }
     if (action === 'desktop-access') {
+      // Turning on screen access is a choice in Hover, not a system grant, so
+      // the setup view has to come before the guided system permissions.
+      if (!state.prefs?.screen) return setWidgetView('setup')
       protect(b, () => openWidgetPermissionsWizard(firstMissingPermission(state, permissionIssue)))
       return
     }
