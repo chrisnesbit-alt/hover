@@ -45,6 +45,51 @@ fn named_next<'a>(goal: &str, done: usize, f: &'a Frame, pick: &Pick) -> Option<
             == 1)
         .then_some(t)
 }
+
+// Type already focuses its target. A separate click on an empty document
+// has no observable effect, so the no-repeat guard correctly stops there.
+fn textedit_area(f: &Frame) -> Option<&Target> {
+    if f.window.app != "TextEdit"
+        || !f.source.starts_with("Accessibility")
+        || f.source.contains("(partial)")
+        || f.restricted
+        || f.document.is_some()
+    {
+        return None;
+    }
+    let mut fields = f.targets.iter().filter(|t| t.editable);
+    let area = fields.next()?;
+    (fields.next().is_none()
+        && area.role == "AXTextArea"
+        && area.label == "Text field"
+        && !area.protected)
+        .then_some(area)
+}
+
+// Limit local binding to short literal words. Leave destinations, conditions,
+// references and follow-up actions to the normal planner.
+fn textedit_literal<'a>(goal: &'a str, f: &Frame) -> Option<(&'a str, String)> {
+    if !f.field_digest.is_empty() || !f.field_values.is_empty() {
+        return None;
+    }
+    let area = textedit_area(f)?;
+    static LITERAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:type ([a-z]+(?: [a-z]+)*)|write the words ([a-z]+(?: [a-z]+)*) in this textedit document)$").unwrap()
+    });
+    static RESERVED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)\b(?:in|into|to|on|at|here|there|if|unless|when|until|before|after|then|",
+            r"and|or|but|not|never|except|without|instead|only|while|my|your|this|that|it|",
+            r"these|those|clipboard|password|secret|send|submit|press|enter|click|open|close|",
+            r"paste|save|delete|repeat|twice|again|using|selected|previous|above|below)\b"
+        ))
+        .unwrap()
+    });
+    let parts = LITERAL.captures(goal)?;
+    let text = parts.get(1).or_else(|| parts.get(2))?.as_str();
+    (text.len() <= 64 && !RESERVED.is_match(text)).then(|| (text, area.id.clone()))
+}
+
 /// The `done`-th directive of the request, when the whole request is free of
 /// conditions and that directive is a plain click or tap. Returns its label.
 fn click_directive(goal: &str, done: usize) -> Option<String> {
@@ -87,12 +132,33 @@ fn has_followup(goal: &str) -> bool {
 // A planner cannot claim a whole sequence finished after just opening
 // an app. Count explicit input verbs, without treating a requested summary
 // or a single "open the browser and search" as another physical action.
-fn required_actions(goal: &str) -> usize {
+fn required_actions(goal: &str, submissions: usize) -> usize {
     static INPUT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)(?:^|\bthen\s+|\band\s+|;\s*)(?:(?:please|also)\s+)?(?:double[ -]click|click|tap|type|paste|press|drag|scroll)\s+").unwrap()
     });
     let clean = navigation::without_prefix(goal);
-    let n = INPUT.find_iter(&clean).count();
+    let mut n = 0;
+    let mut typed = false;
+    let mut remaining = submissions;
+    for verb in INPUT.find_iter(&clean) {
+        let action = verb.as_str().trim_end().to_ascii_lowercase();
+        let key = clean[verb.end()..]
+            .split(|c: char| !c.is_alphabetic())
+            .next()
+            .unwrap_or("");
+        // A submitted Type already presses Enter. Count that explicit pair
+        // once without changing the physical gesture index or step limit.
+        if remaining > 0
+            && typed
+            && action.ends_with("press")
+            && (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
+        {
+            remaining -= 1;
+        } else {
+            n += 1;
+        }
+        typed = action.ends_with("type") || action.ends_with("paste");
+    }
     (n + usize::from(wants_navigation(&clean))).max(1)
 }
 /// Only a named app followed by an explicit input can supply its own
@@ -222,6 +288,7 @@ impl Run<'_> {
         let mut expected = None;
         let mut waits = 0;
         let mut count = 0;
+        let mut submissions = 0;
         let mut last_verified = false;
         let mut moved = 0;
         let current_view = references_current_view(goal);
@@ -293,10 +360,25 @@ impl Run<'_> {
                 );
                 self.ready().await?;
                 engine.event("plan",json!({"req_id":self.id,"steps":steps.iter().map(|s|c.k.redactor.display(&s.goal)).collect::<Vec<_>>()}));
-                return self.desktop(c, &steps, observed).await;
+                return self.desktop(c, DesktopPlan::Steps(&steps), observed).await;
             }
             let start = Instant::now();
-            let (mv, suggestion) = {
+            let insertion = clean
+                .as_ref()
+                .filter(|_| turn == 1 && self.origin == Origin::Local && self.mode == Mode::Drive)
+                .and_then(|f| textedit_literal(goal, f));
+            let (mv, suggestion) = if let Some((text, target)) = &insertion {
+                (
+                    AgentMove::Type {
+                        goal: "Type in the TextEdit document".into(),
+                        target: Some(target.clone()),
+                        text: (*text).into(),
+                        submit: false,
+                        reason: String::new(),
+                    },
+                    None,
+                )
+            } else {
                 let next = async {
                     let Some(view) = clean.as_ref() else {
                         return Ok(None);
@@ -388,7 +470,7 @@ impl Run<'_> {
                         count > 0,
                         "The execution model stopped without taking any action."
                     );
-                    if count < required_actions(goal)
+                    if count < required_actions(goal, submissions)
                         && turn < 12
                         && !history.last().is_some_and(|s| s.starts_with("Incomplete:"))
                     {
@@ -398,7 +480,7 @@ impl Run<'_> {
                         }
                         continue;
                     }
-                    ensure!(count >= required_actions(goal),
+                    ensure!(count >= required_actions(goal, submissions),
                         "The execution model stopped before completing all requested steps. Check the current window.");
                     if !last_verified {
                         self.log(
@@ -482,7 +564,8 @@ impl Run<'_> {
                         return Ok(receipt.value);
                     }
                     let Some(pid) = receipt.pid else {
-                        if has_followup(goal) || !navigation_first || required_actions(goal) > 1 {
+                        if has_followup(goal) || !navigation_first || required_actions(goal, 0) > 1
+                        {
                             self.log(
                                 "unverified",
                                 "Task unfinished",
@@ -676,8 +759,31 @@ impl Run<'_> {
             if let Some(preview) = result {
                 return Ok(preview);
             }
-            let (verified_change, after_frame) =
-                self.verify_agent_action(c, &mut f, &action, &pick).await?;
+            let (verified_change, after_frame) = self
+                .verify_agent_action(
+                    c,
+                    &mut f,
+                    &action,
+                    &pick,
+                    insertion.as_ref().map(|(text, _)| *text),
+                )
+                .await?;
+            if insertion.is_some() {
+                self.log(
+                    "complete",
+                    "Text verified in TextEdit",
+                    "",
+                    None,
+                    None,
+                    None,
+                )?;
+                return Ok(
+                    json!({"answer":"I typed the text in TextEdit and verified it.","steps":1,"verified":true}),
+                );
+            }
+            if matches!(action.gesture, Gesture::Type { submit: true, .. }) {
+                submissions += 1;
+            }
             last_verified = verified_change;
             if !(c.p.pixels || c.p.thumbnails) {
                 cached_after = Some(after_frame);
@@ -772,7 +878,7 @@ impl Run<'_> {
             _ => bail!("No clear action was identified. No input sent."),
         }
         engine.device.require_control()?;
-        if let Verdict::Confirm(reason) = &verdict {
+        let deadline = if let Verdict::Confirm(reason) = &verdict {
             let card = Review {
                 nonce: Uuid::new_v4().to_string(),
                 req_id: self.id.clone(),
@@ -795,68 +901,74 @@ impl Run<'_> {
             };
             self.log("review", &title, reason, Some(f), Some(pick), Some(rect))?;
             let waiting = Instant::now();
-            self.review(card).await?;
+            let deadline = self.review(card).await?;
             if let Some(t) = self.tick.as_mut() {
                 *t += waiting.elapsed()
             }
+            Some(deadline)
         } else {
             engine.event(
                 "target",
                 json!({"phase":"target","step":self.step,"rect":rect}),
             );
-        }
-        self.ready().await?;
+            None
+        };
         let start = Instant::now();
-        let dev = engine.device.clone();
-        let window = f.window.clone();
-        tokio::task::spawn_blocking(move || dev.focus(&window)).await??;
         let visual = matches!(action.target.role.as_str(), "ocr" | "grid");
         let latest = self
-            .agent_observation(visual, Some((f.window.pid, f.window.id)))
-            .await?;
-        let same = if action.target.role == "GrokComposer" {
-            // Feeds and counters can refresh independently of this form. The native
-            // write additionally verifies focus, origin and exact value before Enter.
-            f.window == latest.window
-                && super::grok::composer(f)
-                    .zip(super::grok::composer(&latest))
-                    .is_some_and(|(a, b)| {
-                        a.rect == b.rect
-                            && a.role == b.role
-                            && a.label == b.label
-                            && a.rect == action.target.rect
-                    })
-        } else if verdict == Verdict::Allow
-            && matches!(action.gesture, Gesture::Click)
-            && action.target.is_button_or_link()
-            && !f.source.contains("(partial)")
-            && !latest.source.contains("(partial)")
-            && !guard::private_frame(f)
-            && !guard::private_frame(&latest)
-        {
-            let expected = f.content_identity();
-            if latest.content_identity() != expected {
-                // Replan only a geometry change. A different row, page or field
-                // must not inherit a previous selection.
-                let mut check = latest.clone();
-                if let Some(target) = check.targets.iter_mut().find(|t| t.id == action.target.id) {
-                    target.rect = action.target.rect;
-                    if check.content_identity() == expected {
-                        return Err(Moved.into());
-                    }
+            .before_input(&f.window, action, deadline, |latest| {
+                if matches!(action.gesture, Gesture::Type { .. }) && textedit_area(f).is_some() {
+                    ensure!(
+                        textedit_area(latest).is_some(),
+                        "I could no longer verify the TextEdit document. No text sent."
+                    );
                 }
-                bail!("The target moved or the screen changed. I discarded the action.");
-            }
-            true
-        } else {
-            latest.identity() == f.identity() && (!visual || f.matches_visual(&latest))
-        };
-        ensure!(
-            same,
-            "The target moved or the screen changed. I discarded the action."
-        );
-        platform::validate(&latest, action, &engine.lock, self.ticket)?;
-        self.check_drive_mode()?;
+                let same = if action.target.role == "GrokComposer" {
+                    // Feeds and counters can refresh independently of this form. The native
+                    // write additionally verifies focus, origin and exact value before Enter.
+                    f.window == latest.window
+                        && super::grok::composer(f)
+                            .zip(super::grok::composer(latest))
+                            .is_some_and(|(a, b)| {
+                                a.rect == b.rect
+                                    && a.role == b.role
+                                    && a.label == b.label
+                                    && a.rect == action.target.rect
+                            })
+                } else if verdict == Verdict::Allow
+                    && matches!(action.gesture, Gesture::Click)
+                    && action.target.is_button_or_link()
+                    && !f.source.contains("(partial)")
+                    && !latest.source.contains("(partial)")
+                    && !guard::private_frame(f)
+                    && !guard::private_frame(latest)
+                {
+                    let expected = f.content_identity();
+                    if latest.content_identity() != expected {
+                        // Replan only a geometry change. A different row, page or field
+                        // must not inherit a previous selection.
+                        let mut check = latest.clone();
+                        if let Some(target) =
+                            check.targets.iter_mut().find(|t| t.id == action.target.id)
+                        {
+                            target.rect = action.target.rect;
+                            if check.content_identity() == expected {
+                                return Err(Moved.into());
+                            }
+                        }
+                        bail!("The target moved or the screen changed. I discarded the action.");
+                    }
+                    true
+                } else {
+                    latest.identity() == f.identity() && (!visual || f.matches_visual(latest))
+                };
+                ensure!(
+                    same,
+                    "The target moved or the screen changed. I discarded the action."
+                );
+                Ok(())
+            })
+            .await?;
         f.clocks.safety += elapsed(start);
         let (dev, lock, t, a) = (
             engine.device.clone(),
@@ -875,7 +987,9 @@ impl Run<'_> {
         before: &mut Frame,
         action: &Action,
         pick: &Pick,
+        literal: Option<&str>,
     ) -> Result<(bool, Frame)> {
+        let expected = literal.map(|text| signature([text]));
         let start = Instant::now();
         let original = before.content_identity();
         let mut last = None;
@@ -886,7 +1000,13 @@ impl Run<'_> {
                 .agent_observation(false, Some((before.window.pid, before.window.id)))
                 .await?;
             let identity = after.content_identity();
-            if after.source.contains("(partial)") || identity == original {
+            if after.source.contains("(partial)")
+                || identity == original
+                || expected.as_ref().is_some_and(|digest| {
+                    &after.field_digest != digest
+                        || textedit_area(&after).is_none_or(|area| area.rect != action.target.rect)
+                })
+            {
                 last = None;
                 continue;
             }
@@ -938,5 +1058,67 @@ impl Run<'_> {
             Some(action.target.rect),
         )?;
         bail!("Input sent once. I couldn’t confirm a change and won’t repeat it.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_submitted_type_covers_one_requested_enter_only() {
+        let goal = "Type hello and press Enter";
+        assert_eq!(required_actions(goal, 0), 2);
+        assert_eq!(required_actions(goal, 1), 1);
+        assert_eq!(
+            required_actions("Type hello and press Enter then press Enter", 1),
+            2
+        );
+        assert_eq!(required_actions("Type hello and press Tab", 1), 2);
+        assert_eq!(required_actions("Click Next then press Enter", 1), 2);
+    }
+
+    #[test]
+    fn textedit_requires_an_unambiguous_literal_and_single_document_area() {
+        let frame = Frame {
+            window: WindowInfo {
+                app: "TextEdit".into(),
+                ..Default::default()
+            },
+            source: "Accessibility".into(),
+            targets: vec![Target {
+                role: "AXTextArea".into(),
+                editable: true,
+                label: "Text field".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for goal in [
+            "Type it",
+            "Type my password",
+            "Type hello into Terminal",
+            "Type hello then send",
+            "Type hello if blank",
+            "Type hello\nWorld",
+            "Write the words Hello",
+            "Click Text field",
+        ] {
+            assert!(textedit_literal(goal, &frame).is_none(), "{goal}");
+        }
+        let literal = |f: &Frame| textedit_literal("Type Hello World", f);
+        assert_eq!(literal(&frame).unwrap().0, "Hello World");
+        for change in [
+            |f: &mut Frame| f.window.app = "Terminal".into(),
+            |f: &mut Frame| f.source.push_str(" (partial)"),
+            |f: &mut Frame| f.targets.push(f.targets[0].clone()),
+            |f: &mut Frame| f.targets[0].role = "AXSearchField".into(),
+            |f: &mut Frame| f.targets[0].protected = true,
+            |f: &mut Frame| f.field_digest = signature(["existing"]),
+        ] {
+            let mut altered = frame.clone();
+            change(&mut altered);
+            assert!(literal(&altered).is_none());
+        }
     }
 }

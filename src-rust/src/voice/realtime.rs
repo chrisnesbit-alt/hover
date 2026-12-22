@@ -397,6 +397,7 @@ struct Captions {
     stopped_response: bool,
     transcribing: Option<String>,
     held_desktop_calls: Vec<Value>,
+    stop_deadline: Option<tokio::time::Instant>,
     voice_change: Option<String>,
     local_task: Option<String>,
     spoken_image_ratio: Option<&'static str>,
@@ -472,6 +473,11 @@ impl Captions {
                 self.held_desktop_calls.len() + calls.len() <= 32,
                 "Too many pending desktop voice tools"
             );
+            // Give transcription a short chance to distinguish a voice
+            // switch from a real Stop, without waiting indefinitely.
+            if self.stop_deadline.is_none() && calls.iter().any(|call| call["name"] == STOP) {
+                self.stop_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
+            }
             self.held_desktop_calls.extend(calls);
             return Ok(());
         }
@@ -479,6 +485,17 @@ impl Captions {
         owner.schedule_batch(rt.clone(), id, &calls, self.stopped_response)?;
         self.stopped_response |= calls.iter().any(|call| call["name"] == STOP);
         self.delivery.started(&calls);
+        Ok(())
+    }
+
+    fn abandon_pending(&mut self, owner: &Voice, rt: &Arc<Runtime>, id: &str) -> Result<()> {
+        self.stop_deadline = None;
+        let calls = std::mem::take(&mut self.held_desktop_calls);
+        if !calls.is_empty() {
+            // schedule_batch always executes Stop first. Answer all other
+            // outstanding IDs as cancelled without dispatching their actions.
+            owner.schedule_batch(rt.clone(), id, &calls, true)?;
+        }
         Ok(())
     }
 
@@ -572,7 +589,7 @@ impl Captions {
         match kind {
             "input_audio_buffer.speech_started" => {
                 self.transcribing = Some(item.to_owned());
-                self.held_desktop_calls.clear();
+                self.abandon_pending(owner, rt, id)?;
                 self.voice_change = None;
                 self.local_task = None;
                 self.spoken_image_ratio = None;
@@ -638,6 +655,7 @@ impl Captions {
                         send(json!({"type":"mode","mode":"thinking"}));
                         cancel_filler = true;
                     }
+                    self.stop_deadline = None;
                     let held = std::mem::take(&mut self.held_desktop_calls);
                     self.dispatch(owner, rt, id, held)?;
                 }
@@ -775,7 +793,12 @@ impl Voice {
         tokio::spawn(async move {
             let summary = if let Some((name, args, result_key, fallback, failure)) = tool {
                 let result = tokio::select! { biased;
-                    _ = turn.cancelled() => return,
+                    _ = turn.cancelled() => {
+                        // A new utterance can interrupt a batch. Do not let
+                        // stale input continue or leave the UI saying it runs.
+                        rt.event("voice",json!({"id":session,"type":"tool_cancelled","callId":request,"name":name}));
+                        return;
+                    },
                     result = owner.tool(&rt, &session, &request, name, args) => result,
                 };
                 match result {
@@ -892,15 +915,22 @@ impl Voice {
             let stream = async {
                 loop {
                     let deadline = pending.as_ref().map(|update| update.2);
+                    let stop_deadline = state.stop_deadline;
                     let mut task_reply = None;
                     tokio::select! {
                         biased;
+                        _ = async { tokio::time::sleep_until(stop_deadline.unwrap()).await }, if stop_deadline.is_some() => {
+                            state.abandon_pending(&owner, &rt, &session)?;
+                            state.stopped_response = true;
+                            state.transcribing = None;
+                            state.workflow_input = None;
+                        }
                         _ = keepalive.tick() => {
                             if started.elapsed() >= VOICE_MAX_DURATION {
-                                bail!("Voice session reached the 30-minute safety limit");
+                                bail!(CALL_LIMIT);
                             }
                             if last_activity.elapsed() >= VOICE_IDLE_TIMEOUT {
-                                bail!("Voice session closed after 5 minutes of inactivity");
+                                bail!(IDLE_LIMIT);
                             }
                             timeout(VOICE_WRITE_TIMEOUT, writer.send(Message::Ping(Vec::new().into())))
                                 .await
@@ -1038,7 +1068,7 @@ impl Voice {
                 rt.event(
                     "voice",
                     json!({"type":"ended","id":session,"error":result.is_err(),
-                    "message":if result.is_err(){"Fish Realtime disconnected"}else{"Call ended"}}),
+                    "message":end_message(&result,"Fish Realtime disconnected")}),
                 );
             }
         });
@@ -1358,6 +1388,38 @@ mod tests {
                 reply["toolResponse"]["functionResponses"][0]["response"]["stopped"] == true,
                 should_stop
             );
+        }
+        for next_speech in [true, false] {
+            let ticket = rt.lock.begin().unwrap();
+            let begin = json!({"type":"input_audio_buffer.speech_started","item_id":"late"});
+            captions.receive(&owner, &rt, &id, &begin).unwrap();
+            captions
+                .dispatch(
+                    &owner,
+                    &rt,
+                    &id,
+                    vec![
+                        json!({"name":STOP,"id":"stop-late"}),
+                        json!({"name":"run_desktop_task","id":Uuid::new_v4().to_string()}),
+                    ],
+                )
+                .unwrap();
+            assert!(rt.lock.belongs(ticket));
+            if next_speech {
+                captions.receive(&owner, &rt, &id, &begin).unwrap();
+            } else {
+                tokio::time::sleep_until(captions.stop_deadline.unwrap()).await;
+                captions.abandon_pending(&owner, &rt, &id).unwrap();
+            }
+            assert!(captions.stop_deadline.is_none());
+            assert!(!rt.lock.belongs(ticket));
+            let reply = timeout(Duration::from_secs(1), replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let results = &reply["toolResponse"]["functionResponses"];
+            assert_eq!(results[0]["response"]["stopped"], true);
+            assert!(results[1]["response"]["error"].is_string());
         }
     }
 

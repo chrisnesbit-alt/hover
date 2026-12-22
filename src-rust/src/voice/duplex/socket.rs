@@ -521,7 +521,10 @@ mod tests {
         });
         let normalized = pipe.public_event(&via_args).unwrap().unwrap();
         assert_eq!(normalized["call_id"], "call-args");
-        assert_eq!(normalized["arguments"], json!({"goal": "Close System Settings"}));
+        assert_eq!(
+            normalized["arguments"],
+            json!({"goal": "Close System Settings"})
+        );
 
         let via_json_str = json!({
             "event_type": "function_call",

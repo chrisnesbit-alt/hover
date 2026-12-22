@@ -759,3 +759,51 @@ test('Frontend app wires pinned Skydive annotations, vision_command routing, and
   // Never put raw color-mix(...) in a CSS `color:` property (breaks theme::tests::text_colours_are_read_from_the_stylesheet).
   assert.doesNotMatch(skydiveSection, /(?:^|[;{\s])color\s*:\s*color-mix\(/i)
 })
+
+test('the picture taken after an action is sent early, or at the first moment Duplex accepts it', async () => {
+  for (const [fast, sentAt] of [
+    [true, 0],
+    [false, 650],
+  ]) {
+    const emitted = []
+    let clock = 5000
+    const session = new VisionSession({
+      send: async () => ({}),
+      emitFrame: (jpeg) => emitted.push(jpeg),
+      fastRefresh: () => fast,
+      now: () => clock,
+    })
+    const originalSet = globalThis.setTimeout
+    const waits = []
+    globalThis.setTimeout = (run, ms) => {
+      waits.push([run, ms])
+      return waits.length
+    }
+    try {
+      session.attach('sess-r')
+      await session.setScreen(true)
+      const frame = { id: 'sess-r', jpeg: VALID_JPEG_B64, shielded: false }
+      session.receiveScreenFrame(frame)
+      await new Promise((r) => setImmediate(r))
+      assert.equal(emitted.length, 1)
+      clock += 350
+      // An ordinary early frame is still dropped.
+      session.receiveScreenFrame(frame)
+      await new Promise((r) => setImmediate(r))
+      assert.equal(emitted.length, 1)
+      session.receiveScreenFrame({ ...frame, refresh: true })
+      if (sentAt) {
+        assert.equal(emitted.length, 1)
+        assert.equal(waits.length, 1)
+        assert.equal(waits[0][1], sentAt)
+        clock += sentAt
+        waits[0][0]()
+      }
+      await new Promise((r) => setImmediate(r))
+      assert.equal(emitted.length, 2)
+    } finally {
+      globalThis.setTimeout = originalSet
+      await session.stop()
+    }
+  }
+})

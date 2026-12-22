@@ -2,6 +2,68 @@
 
 All notable changes to Hover are documented here.
 
+## [Unreleased]
+
+### Direct voice actions
+- Direct voice clicks now work in Safety mode. Each one shows the approval card first, instead of being refused.
+- YOLO mode still asks before a direct click or Return key that looks like it sends, pays, deletes or confirms something. Hover reads the real control under the pointer, not only the name the voice model gave.
+- An approval covers one control. If the target changes while the card is open, nothing is sent.
+- After a direct action, the voice model gets the names and positions of up to 18 visible controls, so it can aim the next click without waiting for another picture.
+- Live screen sharing sends the picture taken after an action. The one-per-second limit used to discard it. Duplex still accepts one picture per second, so Hover sends it at the first allowed moment.
+- The local voice log records how long each tool took, with separate times for the check, approval, input and look.
+
+### Desktop setup
+- The desktop access button offers **Enable desktop** again when screen access is off, instead of opening only the system permission guide.
+- The setup view is taller and wraps its buttons, so **Guided setup** and **Done** are no longer cut off.
+
+## [0.9.1] - 2026-12-22
+
+### Typing on Mac
+- A transparent Notification Center window on macOS 27 could block approved typing in TextEdit. Hover now checks the target app and exact window under that surface on Quartz layer 23, as it already did on layer 21. Input still stops if either check fails.
+- Thanks to [@ogreen111](https://github.com/ogreen111) for the [report](https://github.com/promptadvisers/hover/issues/21), [fix and regression tests](https://github.com/promptadvisers/hover/pull/22).
+
+## [0.9.0] - 2026-12-21
+
+### Voice and setup
+- Check the selected microphone locally for eight seconds before starting a call.
+- Start calls muted and hold the floating bar’s **Hold to talk** button to speak. Release, switch windows or wait 30 seconds to mute again.
+- Keep the default microphone muted when the saved device is missing. Pressing Space to interrupt a reply can no longer unmute a call.
+- Get specific next steps when a covered control, focus change or expired approval stops a request.
+
+### Phone companion preview
+- Pair a browser through a private Tailscale Serve link to request one visible button by name. Each click requires approval on the computer in Safety mode.
+- See request status and stop a pending phone request without stopping other desktop work. End the session from either device. A detected double Escape also revokes pairing.
+- Mobile Chromium and WebKit were checked over loopback with a simulated desktop. Physical phone connectivity remains unverified.
+
+### Desktop safeguards
+- Stop and double Escape cancel requests even while Hover is deciding how to handle them. Common filenames no longer open as web addresses, and sending a shortcut alone never counts as a verified change.
+- Skip navigation links for result batches. Recognize browser Back and Forward and count a submitted typing action only once.
+- Fish Realtime honors pending stop requests even if transcription stalls or another utterance begins. Saved workflow descriptions omit unquoted typing instructions.
+- Stop cancels a pending Fish voice switch. A failed switch cannot restart a stopped call.
+- Mac window controls check the chosen window again before moving or minimizing it. The incognito shield stops when it cannot match or finish checking the browser window.
+- Unreadable settings start Hover in Device only mode. Saving keeps a backup of the original file.
+- Windows launches only recognized apps. It withholds screenshots and OCR when its accessibility scan fails or is incomplete.
+- Browser Guard verifies the pairing code before watching a page, checks open shadow roots and retries failed stop signals.
+
+## [0.8.17] - 2026-12-21
+
+### Typing in TextEdit
+- In Safety mode, a short request like “Type hello from Hover” in an empty TextEdit document can go straight to a typing approval. A separate click to focus the document could stop the run before any text was sent.
+- Hover checks that the requested words appear in two stable readings of the same text area. It never retries an unconfirmed insertion.
+
+## [0.8.16] - 2026-12-21
+
+### Desktop control
+- When input interrupts the final click check after approval, Hover waits for Resume and rechecks the original target. The 45-second approval window still applies.
+- On Mac, Hover can verify a control beneath a display-sized Dock surface. Both Accessibility and AppKit must confirm the intended recipient. A window that intercepts the click still blocks input.
+
+## [0.8.15] - 2026-12-21
+
+### Chrome tabs and desktop control
+- On macOS, “Close the Example Domain tab in Chrome” uses the tab’s own Close button. Hover requires a unique full title and another tab in the window. It checks the remaining tab identities after one press.
+- A floating panel on Mac can let input through. Hover now checks the receiving app and window before acting under that kind of panel.
+- Voice tools can explain covered controls, changed targets and untrusted instructions without sending window titles or raw error details to the voice service.
+
 ## [0.8.14] - 2026-12-20
 
 ### Desktop requests

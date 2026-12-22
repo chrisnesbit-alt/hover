@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>NSMicrophoneUsageDescription</key><string>Use the microphone when you start a voice session.</string>
+<key>NSMicrophoneUsageDescription</key><string>Use the microphone for a local input test or a voice session you start.</string>
 <key>NSCameraUsageDescription</key><string>Use the camera when you share live video during a voice session.</string>
 <key>NSScreenCaptureUsageDescription</key><string>Inspect the active target window for a desktop task you request.</string>
 <key>NSAppleEventsUsageDescription</key><string>Adjust system appearance preferences when you request dark or light mode.</string>

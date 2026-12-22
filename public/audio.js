@@ -33,7 +33,8 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms
 // between WebKit and Chromium. Map them by error name to something a person
 // can act on, worded so the interface can offer the right settings button.
 export const savedMicMissing = (error) =>
-  ['OverconstrainedError', 'NotFoundError', 'DevicesNotFoundError'].includes(error?.name)
+  ['NotFoundError', 'DevicesNotFoundError'].includes(error?.name) ||
+  (error?.name === 'OverconstrainedError' && error.constraint === 'deviceId')
 export function micError(error) {
   const text =
     {
@@ -56,11 +57,13 @@ export class Conversation {
     this.epoch = 0
     this.level = 0
   }
-  async start(prefs, nativeMic = false, muted = false) {
+  async start(prefs, nativeMic = false, muted = prefs.start_muted === true) {
     if (this.open || prefs.voice === 'text') return
     this.open = true
+    this.service = prefs.voice
     this.muted = muted
     const epoch = ++this.epoch
+    let mutedStatus = 'Muted'
     const realtime = prefs.voice === 'fish_realtime'
     this.update('Calibrating microphone')
     try {
@@ -88,13 +91,21 @@ export class Conversation {
           media = await this.capture(constraints(prefs.mic))
         } catch (error) {
           // A saved microphone that is unplugged must not block every call.
+          if (epoch !== this.epoch) return
           if (!prefs.mic || !savedMicMissing(error)) throw micError(error)
           try {
             media = await this.capture(constraints(''))
           } catch (again) {
             throw micError(again)
           }
-          this.update('Saved microphone not found. Using the default one.')
+          if (epoch !== this.epoch) {
+            media.getTracks().forEach((track) => track.stop())
+            return
+          }
+          // A fallback may be a room mic. Never transmit until the user opts in.
+          this.muted = muted = true
+          mutedStatus = 'Muted · default mic'
+          this.update('Saved microphone missing. Default mic muted.')
         }
       }
       if (epoch !== this.epoch) {
@@ -219,6 +230,7 @@ export class Conversation {
         this.node = node
         const stream = (this.stream = new LiveInput((data) => {
           if (epoch !== this.epoch || this.muted) return
+          if (this.hold) this.sentDuringHold = true
           this.send('voice_input', { id: this.id, kind: 'audio', value: bytes64(data) }).catch(() => {
             if (epoch === this.epoch) this.end('Audio channel closed')
           })
@@ -243,7 +255,7 @@ export class Conversation {
           if (muted) {
             clearTimeout(this.setupTimer)
             this.ready = true
-            this.update('Muted')
+            this.update(mutedStatus)
           }
         }
         return
@@ -251,7 +263,7 @@ export class Conversation {
       if (epoch === this.epoch) {
         clearTimeout(this.setupTimer)
         this.ready = true
-        this.update(muted ? 'Muted' : 'Listening')
+        this.update(muted ? mutedStatus : 'Listening')
       }
     } catch (error) {
       if (epoch === this.epoch) {
@@ -399,6 +411,7 @@ export class Conversation {
         this.duplex?.bridge(e.event)
         break
       case 'mode':
+        if (e.mode === 'reconnecting') this.releaseTalk()
         if (this.ready && !this.muted)
           this.update(
             { speaking: 'Speaking', thinking: 'Thinking', reconnecting: 'Reconnecting' }[e.mode] ||
@@ -406,7 +419,7 @@ export class Conversation {
           )
         break
       case 'audio':
-        if (this.player && !this.workflowReceipt) {
+        if (this.player && !this.workflowReceipt && !this.holdingInput()) {
           this.player.push(e.data)
           if (!this.muted) this.update('Speaking')
         }
@@ -421,7 +434,7 @@ export class Conversation {
         if (!this.muted) this.update('Listening')
         break
       case 'requested_stop':
-        if (!this.interrupt()) this.toggleMute().catch(() => {})
+        this.stopSpeaking()
         break
       case 'turn': {
         if (this.workflowReceipt) break
@@ -454,7 +467,7 @@ export class Conversation {
     }
   }
   playWorkflowReceipt({ data }) {
-    if (this.workflowReceipt) return
+    if (this.workflowReceipt || this.holdingInput()) return
     if (!data || !this.player) {
       if (!this.muted) this.update('Listening')
       return
@@ -485,7 +498,7 @@ export class Conversation {
     if (this.player?.active()) {
       this.player.stop()
       if (!this.muted) this.update('Listening')
-      this.send('voice_input', { id: this.id, kind: 'end', value: '' }).catch(() => {})
+      this.send('voice_input', { id: this.id, kind: 'interrupt', value: '' }).catch(() => {})
       return true
     }
     return false
@@ -498,12 +511,76 @@ export class Conversation {
     this.send('voice_input', { id: this.id, kind: 'video', value: base64Jpeg }).catch(() => {})
     return true
   }
+  stopSpeaking() {
+    // Space may arrive from the console after the user has already released.
+    // Only an explicit mic gesture may reopen a muted track.
+    if (this.hold) return this.releaseTalk()
+    if (this.interrupt() || this.muted) return
+    this.changeMute(true).catch(() => {})
+  }
+  holdingInput() {
+    return this.hold && (this.service === 'gemini' || this.service === 'gemini4')
+  }
+  beginTalk() {
+    if (!this.open || !this.ready || !this.muted || this.hold || this.changingMute || this.duplex?.reconnecting) return false
+    const hold = (this.hold = {})
+    // Half-duplex playback gates input. Stop it and ignore late chunks
+    // while the user is holding the button, including spoken receipts.
+    if (this.holdingInput()) this.interrupt()
+    hold.limit = setTimeout(() => {
+      if (this.hold === hold) this.releaseTalk()
+    }, 30000)
+    this.changeMute(false).catch(() => {
+      if (this.hold === hold) this.end('Microphone stopped')
+    })
+    return true
+  }
+  releaseTalk() {
+    if (!this.hold) return
+    clearTimeout(this.hold.limit)
+    this.hold = null
+    // Fish Live can still be negotiating publication. Invalidate the
+    // call so a late completion cannot re-enable this or a newer track.
+    if (this.changingMute) {
+      void this.end('Voice stopped while the microphone was connecting')
+      return
+    }
+    const epoch = this.epoch
+    this.changeMute(true).catch(() => {
+      if (epoch === this.epoch) this.end('Microphone stopped')
+    })
+    if (this.open && this.stream && this.sentDuringHold) {
+      // Realtime treats the Gemini end signal as cancel. Give its voice
+      // detector a short, synthetic silence instead of any more mic audio.
+      if (this.service === 'fish_realtime') {
+        const silence = new Int16Array(320)
+        let frames = 50
+        this.tail = setInterval(() => {
+          if (epoch !== this.epoch || !this.muted || !this.open || !frames--) {
+            clearInterval(this.tail)
+            return
+          }
+          this.send('voice_input', { id: this.id, kind: 'audio', value: bytes64(silence) }).catch(() => {})
+        }, 20)
+      } else {
+        this.send('voice_input', { id: this.id, kind: 'end', value: '' }).catch(() => {
+          if (epoch === this.epoch) this.end('Audio channel closed')
+        })
+      }
+    }
+    this.sentDuringHold = false
+  }
   async toggleMute() {
+    if (this.hold) return this.releaseTalk()
+    if (this.open && !this.ready) return this.end('Voice setup cancelled')
+    return this.changeMute(!this.muted)
+  }
+  async changeMute(muted) {
     if (!this.open || !this.ready) return
     if (this.changingMute) return
     const epoch = this.epoch
     this.changingMute = true
-    const muted = !this.muted
+    clearInterval(this.tail)
     const raw = this.direct?.raw?.getAudioTracks()[0]
     try {
       if (raw && muted) raw.enabled = false
@@ -532,6 +609,10 @@ export class Conversation {
   async end(reason = 'Voice off') {
     if (!this.open) return
     this.open = false
+    clearInterval(this.tail)
+    clearTimeout(this.hold?.limit)
+    this.hold = null
+    this.sentDuringHold = false
     this.epoch++
     this.ready = false
     this.muted = false

@@ -778,7 +778,7 @@ Decide the SINGLE best next action to accomplish the user's goal. Return ONLY on
    {{"action":"open_app","app":"App Name","reason":"short status"}}
 3. Click a visible UI control (prefer the exact element id like "el_014" from screen.elements when visible, plus a clear goal describing the control):
    {{"action":"click","target":"el_014","goal":"Click <label>","double":false,"reason":"short status"}}
-4. Type text into a visible editable control (set submit:true to press Enter right after typing, e.g. in a search box):
+4. Type text into a visible editable control. Typing focuses the field automatically. Never click a visible field first just to focus it. Use submit:false for document edits. Set submit:true only when Enter is intended, e.g. in a search box:
    {{"action":"type","target":"el_005","goal":"Type into search box","text":"...","submit":true,"reason":"short status"}}
 5. Scroll the active window:
    {{"action":"scroll","direction":"down","reason":"short status"}}

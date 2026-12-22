@@ -21,6 +21,25 @@ const packages = [
   '@fontsource-variable/newsreader',
 ]
 
+async function licenseTerms(name, file) {
+  let terms = (await readFile(resolve('node_modules', name, file), 'utf8')).replaceAll('\r\n', '\n').trim()
+  if (name.startsWith('@fontsource-variable/')) {
+    // Both faces have the same owner. Retain the attribution once and
+    // the complete OFL without the font index's project links.
+    const [index, ...license] = terms.split('\n')
+    const owners = [...new Set(index.match(/Copyright \d{4} The [a-z ]+ Project Authors/gi))]
+    if (owners.length !== 1 || !terms.includes('SIL Open Font License'))
+      throw Error('Check font attribution for ' + name)
+    terms = [owners[0], ...license].join('\n')
+  }
+  return terms
+}
+
+export async function fontNotices() {
+  const fonts = packages.filter((name) => name.startsWith('@fontsource-variable/'))
+  return (await Promise.all(fonts.map((name) => licenseTerms(name, 'LICENSE')))).join('\n\n')
+}
+
 export function notices() {
   return {
     name: 'interface-notices',
@@ -32,16 +51,7 @@ export function notices() {
             const dir = resolve('node_modules', name)
             const meta = JSON.parse(await readFile(resolve(dir, 'package.json'), 'utf8'))
             const file = { '@tauri-apps/api': 'LICENSE-MIT', 'punycode.js': 'LICENSE-MIT.txt', 'uc.micro': 'LICENSE.txt' }[name] || 'LICENSE'
-            let terms = (await readFile(resolve(dir, file), 'utf8')).replaceAll('\r\n', '\n').trim()
-            if (name.startsWith('@fontsource-variable/')) {
-              // Both faces have the same owner. Retain the attribution once and
-              // the complete OFL without the font index's project links.
-              const [index, ...license] = terms.split('\n')
-              const owners = [...new Set(index.match(/Copyright \d{4} The [a-z ]+ Project Authors/gi))]
-              if (owners.length !== 1 || !terms.includes('SIL Open Font License'))
-                throw Error('Check font attribution for ' + name)
-              terms = [owners[0], ...license].join('\n')
-            }
+            const terms = await licenseTerms(name, file)
             return { name, version: meta.version, terms }
           }),
         )

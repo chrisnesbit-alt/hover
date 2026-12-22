@@ -28,7 +28,7 @@ pub const MAX_COLORS_BYTES: u64 = 16 * 1024;
 pub const MAX_NAME_BYTES: u64 = 128;
 const MAX_NAME_CHARS: usize = 48;
 
-/// Colour roles in `public/app.css`, each read from the first Omarchy key that is set.
+/// Colour roles in `public/theme.css`, each read from the first Omarchy key that is set.
 const ROLES: [(&str, &[&str]); 9] = [
     ("background", &["background"]),
     ("foreground", &["foreground"]),
@@ -41,7 +41,7 @@ const ROLES: [(&str, &[&str]); 9] = [
     ("cyan", &["cyan"]),
 ];
 
-/// The built-in palettes, matching the `:root` blocks in `public/app.css`.
+/// The built-in palettes, matching the `:root` blocks in `public/theme.css`.
 const LIGHT: [&str; 9] = [
     "#ffffff", "#09101d", "#2468b5", "#b53226", "#27836c", "#e6c17c", "#f96b1a", "#a78bfa",
     "#38bdf8",
@@ -718,7 +718,7 @@ cyan = "#56949f"
 
     #[test]
     fn built_in_palettes_match_the_stylesheet_and_pass_every_check() {
-        let css = include_str!("../../public/app.css");
+        let css = include_str!("../../public/theme.css");
         for (selector, roles) in [(":root {", LIGHT), (":root[data-theme='dark'] {", DARK)] {
             let block = css
                 .split(selector)
@@ -745,10 +745,13 @@ cyan = "#56949f"
             foreground,
         };
         assert_eq!(text_recipes(css), vec![r(2, 0.16, 0.95), r(4, 0.75, 1.)]);
-        let stylesheet: Vec<(usize, f64, f64)> = text_recipes(include_str!("../../public/app.css"))
-            .into_iter()
-            .map(|g| (g.role, g.share, g.foreground))
-            .collect();
+        let stylesheet: Vec<(usize, f64, f64)> = text_recipes(concat!(
+            include_str!("../../public/theme.css"),
+            include_str!("../../public/app.css")
+        ))
+        .into_iter()
+        .map(|g| (g.role, g.share, g.foreground))
+        .collect();
         assert_eq!(
             stylesheet, TEXT_RECIPES,
             "update TEXT_RECIPES to match public/app.css"

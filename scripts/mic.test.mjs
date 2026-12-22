@@ -30,8 +30,87 @@ test('A missing or busy microphone gets its own plain message and other errors p
 })
 
 test('Only a missing device triggers the fall back to the default microphone', () => {
-  assert.ok(savedMicMissing(failure('OverconstrainedError', '')))
+  const constraint = failure('OverconstrainedError', '')
+  assert.ok(!savedMicMissing(constraint))
+  constraint.constraint = 'echoCancellation'
+  assert.ok(!savedMicMissing(constraint))
+  constraint.constraint = 'deviceId'
+  assert.ok(savedMicMissing(constraint))
   assert.ok(savedMicMissing(failure('NotFoundError', '')))
   assert.ok(!savedMicMissing(webkitDenied))
   assert.ok(!savedMicMissing(failure('NotReadableError', '')))
+})
+
+import { MicCheck } from '../public/mic-check.js'
+
+function localInput(sample = 0) {
+  const track = new EventTarget()
+  track.stops = 0
+  track.stop = () => track.stops++
+  const stream = { getAudioTracks: () => [track], getTracks: () => [track] }
+  const context = {
+    async resume() {},
+    async close() { this.closed = true },
+    createMediaStreamSource(actual) {
+      assert.equal(actual, stream)
+      return { connect() {}, disconnect() {} }
+    },
+    sampleRate: 48000,
+    createAnalyser() {
+      return { frequencyBinCount: 512, disconnect() {}, getFloatTimeDomainData(buf) { buf.fill(sample) } }
+    },
+  }
+  return { track, stream, context }
+}
+
+test('The local mic test meters only the selected device and stops after eight seconds', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  for (const sample of [0, 0.0625]) {
+    const { stream, context, track } = localInput(sample)
+    const events = []
+    const test = new MicCheck((e) => events.push(e), async (request) => {
+      assert.deepEqual(request.deviceId, { exact: 'selected' })
+      return stream
+    }, () => context)
+    await test.start('selected')
+    assert.equal(events.at(-1).level, sample * 10)
+    t.mock.timers.tick(8000)
+    assert.equal(track.stops, 1)
+    assert(context.closed && !events.at(-1).active)
+    assert.match(events.at(-1).message, sample ? /Sound detected/ : /No sound/)
+    test.stop()
+    assert.equal(track.stops, 1)
+  }
+})
+
+test('Late permissions, unplugging, and an old track ending cannot affect a new mic check', async () => {
+  const a = localInput(), b = localInput()
+  const pending = Promise.withResolvers()
+  const test = new MicCheck(() => {}, (req) => req.deviceId ? pending.promise : b.stream, () => b.context)
+  const first = test.start('selected')
+  test.stop()
+  await test.start('')
+  pending.resolve(a.stream)
+  await first
+  a.track.dispatchEvent(new Event('ended'))
+  assert.equal(a.track.stops, 1)
+  assert.equal(b.track.stops, 0)
+  b.track.dispatchEvent(new Event('ended'))
+  assert.equal(b.track.stops, 1)
+  assert(b.context.closed)
+})
+
+test('A missing saved mic is never silently replaced in the device test', async () => {
+  for (const name of ['NotFoundError', 'NotAllowedError']) {
+    let attempt = 0
+    let result
+    const check = new MicCheck((e) => { result = e }, async () => {
+      attempt++
+      throw failure(name, 'private device details')
+    })
+    await check.start('mic')
+    assert.equal(attempt, 1)
+    assert(!result.active && !result.message.includes('private'))
+    assert.equal(result.permission, name === 'NotAllowedError')
+  }
 })

@@ -595,15 +595,18 @@ static bool chromeLabelIsPrivate(NSString *text) {
 // that omit "Incognito" or "Private" from AXTitle (such as Safari Private
 // Browsing or Chrome on macOS) are caught before any text or pixels are read.
 static bool browserWindowIsPrivate(AXUIElementRef window) {
-    if (!window) return false;
+    // An incomplete check cannot authorize reading a page or taking pixels.
+    if (!window) return true;
     if (titleMentionsPrivate(validText(attribute(window, @"AXTitle"))) ||
         titleMentionsPrivate(validText(attribute(window, @"AXDescription"))))
         return true;
     NSMutableArray *queue = [NSMutableArray arrayWithObject:(__bridge id)window];
     CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
-    for (NSUInteger i = 0; i < queue.count && i < 140 && CFAbsoluteTimeGetCurrent() - start < 0.04; i++) {
+    for (NSUInteger i = 0; i < queue.count; i++) {
+        if (CFAbsoluteTimeGetCurrent() - start >= 0.20) return true;
         AXUIElementRef el = (__bridge AXUIElementRef)queue[i];
         NSString *role = validText(attribute(el, @"AXRole"));
+        if (!role.length) return true;
         if ([role isEqual:@"AXWebArea"] || [role isEqual:@"AXScrollArea"] ||
             [role isEqual:@"AXMenuBar"] || [role isEqual:@"AXMenu"])
             continue;
@@ -617,9 +620,10 @@ static bool browserWindowIsPrivate(AXUIElementRef window) {
                 return true;
         }
         id children = attribute(el, @"AXChildren");
+        if (!i && (![children isKindOfClass:NSArray.class] || ![children count])) return true;
         if ([children isKindOfClass:NSArray.class]) {
             for (id child in (NSArray *)children) {
-                if (queue.count >= 140) break;
+                if (queue.count >= 512) return true;
                 [queue addObject:child];
             }
         }
@@ -897,7 +901,7 @@ static uint32_t browserSourceID;
 static uint32_t browserSourceDisplay;
 static pid_t browserSourceForeground;
 
-static id browserWindowOnDisplay(AXUIElementRef app, NSDictionary *front) {
+static id standardWindowForBounds(AXUIElementRef app, NSDictionary *front) {
     NSDictionary *b = front[@"bounds"];
     CGRect expected = CGRectMake([b[@"x"] doubleValue], [b[@"y"] doubleValue],
                                  [b[@"w"] doubleValue], [b[@"h"] doubleValue]);
@@ -929,7 +933,7 @@ static id displayBrowserWindow(AXUIElementRef app, pid_t pid, uint32_t display,
             displayForRectCached(windowRect(entry), &screens) != display) continue;
         NSDictionary *candidate = windowInfo(entry);
         if (!candidate) continue;
-        id window = browserWindowOnDisplay(app, candidate);
+        id window = standardWindowForBounds(app, candidate);
         if (window) {
             if (matched) *matched = candidate;
             return window;
@@ -1177,6 +1181,7 @@ char *rd_post_info(int pid) {
         if (!win)
             return NULL;
         AXUIElementRef window = (__bridge AXUIElementRef)win;
+        if (atomic_load(&incognitoShieldOn) && browserWindowIsPrivate(window)) return NULL;
         NSString *title = validText(attribute(window, @"AXTitle"));
         if ([title localizedCaseInsensitiveContainsString:@"private"] ||
             [title localizedCaseInsensitiveContainsString:@"incognito"])
@@ -1226,30 +1231,19 @@ static double rectIoU(CGRect a, CGRect b) {
     double ua = CGRectGetWidth(a) * CGRectGetHeight(a) + CGRectGetWidth(b) * CGRectGetHeight(b) - ia;
     return ua > 0.0 ? ia / ua : 0.0;
 }
+// The Rust caller has already identified a browser. An absent or ambiguous
+// window must not be replaced with another window from the same process.
 bool rd_window_private(int pid, double x, double y, double w, double h) {
     @autoreleasepool {
-        if (!atomic_load(&incognitoShieldOn) || !AXIsProcessTrusted()) return false;
-        NSRunningApplication *owner = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        if (!owner || !isBrowserBundle(owner.bundleIdentifier)) return false;
+        if (!atomic_load(&incognitoShieldOn)) return false;
+        if (!AXIsProcessTrusted() || pid <= 0) return true;
         AXUIElementRef app = AXUIElementCreateApplication(pid);
+        if (!app) return true;
         AXUIElementSetMessagingTimeout(app, 0.08);
-        id win = attribute(app, @"AXFocusedWindow") ?: attribute(app, @"AXMainWindow");
-        CGRect target = CGRectMake(x, y, w, h);
-        if (win) {
-            CGRect f = axBounds((__bridge AXUIElementRef)win);
-            if (rectIoU(f, target) < 0.65) {
-                NSArray *windows = attribute(app, @"AXWindows");
-                for (id candidate in windows) {
-                    if (rectIoU(axBounds((__bridge AXUIElementRef)candidate), target) >= 0.65) {
-                        win = candidate;
-                        break;
-                    }
-                }
-            }
-        }
-        bool priv = win ? browserWindowIsPrivate((__bridge AXUIElementRef)win) : false;
+        id win = standardWindowForBounds(app, @{@"bounds" : box(CGRectMake(x, y, w, h))});
+        bool blocked = browserWindowIsPrivate((__bridge AXUIElementRef)win);
         CFRelease(app);
-        return priv;
+        return blocked;
     }
 }
 char *rd_ax(int pid, double x, double y, double w, double h, const char *expectedPost) {
@@ -2232,7 +2226,7 @@ bool rd_focus(int pid, unsigned int wid) {
 }
 static bool systemPlane(NSDictionary *info, CGPoint point) {
     int layer = [info[(id)kCGWindowLayer] intValue];
-    if (layer != 21 && layer != 24)
+    if (layer != 20 && layer != 21 && layer != 23 && layer != 24)
         return false;
     CGDirectDisplayID display = 0;
     uint32_t count = 0;
@@ -2297,6 +2291,10 @@ static bool pointReaches(int pid, unsigned int window, CGPoint point) {
         dispatch_sync(dispatch_get_main_queue(), check);
     return exact && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid;
 }
+static bool floatingPanelNeedsProof(int layer, pid_t owner, pid_t target) {
+    return layer == NSFloatingWindowLevel && owner > 0 && owner != getpid() && owner != target;
+}
+
 int rd_hit(int pid, unsigned int wid, double x, double y) {
     @autoreleasepool {
         if (!atomic_load(&listening))
@@ -2311,14 +2309,13 @@ int rd_hit(int pid, unsigned int wid, double x, double y) {
             if ([d[(id)kCGWindowNumber] unsignedIntValue] == wid &&
                 [d[(id)kCGWindowOwnerPID] intValue] == pid)
                 return verifyPoint && !pointReaches(pid, wid, p) ? 7 : 0;
-            // A window above the status layer may be a click-through overlay, such
-            // as a screen recorder's capture frame. Do not refuse on its layer
-            // alone: keep going and let the exact hit test below decide whether
-            // the point really reaches the target. An opaque window still fails
-            // that test. Hover's own windows are handled by the caller.
+            // A separate floating panel can ignore mouse events just like a
+            // recorder above the status bar. Both AX and AppKit must confirm
+            // the recipient. Ordinary windows and same-app panels still block.
+            int layer = [d[(id)kCGWindowLayer] intValue];
+            pid_t owner = [d[(id)kCGWindowOwnerPID] intValue];
             if (systemCursor(d) || systemPlane(d, p) ||
-                ([d[(id)kCGWindowLayer] intValue] >= 25 &&
-                 [d[(id)kCGWindowOwnerPID] intValue] != getpid())) {
+                (owner != getpid() && layer >= 25) || floatingPanelNeedsProof(layer, owner, pid)) {
                 verifyPoint = true;
                 continue;
             }
@@ -2595,6 +2592,110 @@ int rd_skydive_focus_guard(void) {
     }
 }
 
+static NSString *directLabel(AXUIElementRef el, BOOL editable) {
+    // The value of a text field is the person's own writing. Leave it out.
+    NSArray *names = editable ? @[@"AXTitle", @"AXDescription", @"AXPlaceholderValue", @"AXHelp"]
+                              : @[@"AXTitle", @"AXDescription", @"AXValue", @"AXHelp"];
+    for (NSString *name in names) {
+        NSString *text = validText(attribute(el, name));
+        if (text.length)
+            return text;
+    }
+    if (editable)
+        return @"";
+    // Web buttons often keep their name in a child text element.
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:(__bridge id)el];
+    NSMutableArray *words = [NSMutableArray new];
+    for (NSUInteger i = 0; i < queue.count && i < 24 && words.count < 4; i++) {
+        AXUIElementRef e = (__bridge AXUIElementRef)queue[i];
+        if (i && [validText(attribute(e, @"AXRole")) isEqual:@"AXStaticText"]) {
+            NSString *text = validText(attribute(e, @"AXValue"));
+            if (text.length)
+                [words addObject:text];
+            continue;
+        }
+        id children = attribute(e, @"AXChildren");
+        if ([children isKindOfClass:NSArray.class])
+            for (id child in children)
+                if (queue.count < 24)
+                    [queue addObject:child];
+    }
+    return [words componentsJoinedByString:@" "];
+}
+
+// Name the control under a Quartz point, or the focused control, before a
+// direct Skydive action. Reads one element and its close relatives only.
+char *rd_skydive_target(bool pointed, double x, double y) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted())
+            return NULL;
+        AXUIElementRef sys = AXUIElementCreateSystemWide();
+        if (!sys)
+            return NULL;
+        AXUIElementSetMessagingTimeout(sys, 0.08);
+        id found = nil;
+        if (pointed) {
+            AXUIElementRef hit = NULL;
+            if (AXUIElementCopyElementAtPosition(sys, (float)x, (float)y, &hit) == kAXErrorSuccess && hit)
+                found = CFBridgingRelease(hit);
+        } else {
+            found = attribute(sys, @"AXFocusedUIElement");
+        }
+        CFRelease(sys);
+        if (!found)
+            return NULL;
+        static NSSet *controls, *fields;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            controls = [NSSet setWithArray:@[
+                @"AXButton", @"AXLink", @"AXMenuItem", @"AXMenuButton", @"AXPopUpButton", @"AXCheckBox",
+                @"AXRadioButton", @"AXTab", @"AXMenuBarItem", @"AXDockItem", @"AXSwitch"
+            ]];
+            fields = [NSSet setWithArray:@[ @"AXTextField", @"AXTextArea", @"AXSearchField", @"AXComboBox" ]];
+        });
+        id chosen = found;
+        id step = found;
+        for (int depth = 0; depth < 6 && step; depth++) {
+            NSString *role = validText(attribute((__bridge AXUIElementRef)step, @"AXRole"));
+            if ([controls containsObject:role] || [fields containsObject:role]) {
+                chosen = step;
+                break;
+            }
+            if ([@[ @"AXWindow", @"AXWebArea", @"AXApplication" ] containsObject:role])
+                break;
+            step = attribute((__bridge AXUIElementRef)step, @"AXParent");
+        }
+        AXUIElementRef el = (__bridge AXUIElementRef)chosen;
+        AXUIElementSetMessagingTimeout(el, 0.08);
+        NSString *role = validText(attribute(el, @"AXRole"));
+        if ([validText(attribute(el, @"AXSubrole")) isEqual:@"AXSearchField"])
+            role = @"AXSearchField";
+        BOOL editable = [fields containsObject:role];
+        pid_t pid = 0;
+        AXUIElementGetPid(el, &pid);
+        NSString *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid].localizedName ?: @"";
+        id window = attribute(el, @"AXWindow");
+        NSString *title = window ? validText(attribute((__bridge AXUIElementRef)window, @"AXTitle")) : @"";
+        id button = nil;
+        if (!pointed) {
+            // Return presses the default button of a sheet before its window's.
+            id sheet = attribute(el, @"AXTopLevelUIElement");
+            if (sheet)
+                button = attribute((__bridge AXUIElementRef)sheet, @"AXDefaultButton");
+            if (!button && window)
+                button = attribute((__bridge AXUIElementRef)window, @"AXDefaultButton");
+        }
+        return encoded(@{
+            @"app" : app,
+            @"title" : title,
+            @"role" : role,
+            @"label" : directLabel(el, editable),
+            @"default_button" : button ? directLabel((__bridge AXUIElementRef)button, NO) : @"",
+            @"editable" : @(editable)
+        });
+    }
+}
+
 static BOOL focusedBrowserMatchesWindow(int pid, uint32_t wid, id focused) {
     NSDictionary *front = browserFront();
     if ([front[@"pid"] intValue] == pid && [front[@"id"] unsignedIntValue] == wid)
@@ -2608,7 +2709,7 @@ static BOOL focusedBrowserMatchesWindow(int pid, uint32_t wid, id focused) {
         if (!pinned) return NO;
         AXUIElementRef app = AXUIElementCreateApplication(pid);
         AXUIElementSetMessagingTimeout(app, .1);
-        id expected = browserWindowOnDisplay(app, pinned);
+        id expected = standardWindowForBounds(app, pinned);
         CFRelease(app);
         return [expected isEqual:focused];
     }
@@ -2674,6 +2775,61 @@ static NSArray *focusedBrowserTabs(int pid, uint32_t wid, BOOL input) {
         [queue addObjectsFromArray:[children subarrayWithRange:NSMakeRange(0, MIN(room, children.count))]];
     }
     return nil;
+}
+
+// Only inspect Chrome's native tab strip. Page buttons, keyboard focus and
+// tab positions are never used to select a tab for this operation.
+char *rd_chrome_close_target(int pid, uint32_t wid, const char *name, void **button) {
+    @autoreleasepool {
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (![app.bundleIdentifier isEqual:@"com.google.Chrome"] || !name) return NULL;
+        NSString *title = [NSString stringWithUTF8String:name];
+        if (!title.length) return NULL;
+        NSArray *tabs = focusedBrowserTabs(pid, wid, YES);
+        if (tabs.count < 2 || tabs.count > 256) return NULL;
+        NSArray *ids = browserTabIDs(tabs, YES);
+        if (ids.count != tabs.count) return NULL;
+        NSUInteger match = NSNotFound;
+        for (NSUInteger i = 0; i < tabs.count; ++i) {
+            AXUIElementRef tab = (__bridge AXUIElementRef)tabs[i];
+            if (![attribute(tab, @"AXSubrole") isEqual:@"AXTabButton"]) return NULL;
+            id label = attribute(tab, @"AXTitle");
+            if (![label isKindOfClass:NSString.class] || ![label length]) return NULL;
+            if ([title caseInsensitiveCompare:label] == NSOrderedSame) {
+                if (match != NSNotFound) return NULL;
+                match = i;
+            }
+        }
+        if (match == NSNotFound) return NULL;
+        AXUIElementRef tab = (__bridge AXUIElementRef)tabs[match];
+        NSArray *children = attribute(tab, @"AXChildren");
+        if (![children isKindOfClass:NSArray.class]) return NULL;
+        id close = nil;
+        for (id child in children) {
+            if (CFGetTypeID((__bridge CFTypeRef)child) != AXUIElementGetTypeID()) return NULL;
+            AXUIElementRef item = (__bridge AXUIElementRef)child;
+            if (![attribute(item, @"AXRole") isEqual:@"AXButton"] ||
+                ![attribute(item, @"AXTitle") isEqual:@"Close"]) continue;
+            if (close || ![attribute(item, @"AXEnabled") isEqual:@YES]) return NULL;
+            close = child;
+        }
+        if (!close) return NULL;
+        CGRect rect = axBounds((__bridge AXUIElementRef)close);
+        if (CGRectIsEmpty(rect) || !CGRectContainsRect(axBounds(tab), rect)) return NULL;
+        char *data = encoded(@{@"tab":ids[match], @"ids":ids, @"rect":box(rect)});
+        if (data && button) *button = (__bridge_retained void *)close;
+        return data;
+    }
+}
+
+// Consume the retained reference even if the Rust interlock rejected input.
+bool rd_finish_chrome_close(void *button, int pid, bool press) {
+    @autoreleasepool {
+        id item = CFBridgingRelease(button);
+        return press && item && atomic_load(&listening) &&
+               NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid &&
+               AXUIElementPerformAction((__bridge AXUIElementRef)item, kAXPressAction) == kAXErrorSuccess;
+    }
 }
 
 char *rd_browser_tab_strip(int pid, uint32_t wid) {
@@ -3061,11 +3217,13 @@ bool rd_window_action(int pid, uint32_t wid, int action, uint32_t targetDisplay)
     @autoreleasepool {
         if (!AXIsProcessTrusted() || pid <= 0 || !wid)
             return false;
+        NSDictionary *front = top();
+        if ([front[@"id"] unsignedIntValue] != wid || [front[@"pid"] intValue] != pid) return false;
         AXUIElementRef app = AXUIElementCreateApplication(pid);
         AXUIElementSetMessagingTimeout(app, .12);
-        id focused = attribute(app, @"AXFocusedWindow") ?: attribute(app, @"AXMainWindow");
-        if (!focused) { CFRelease(app); return false; }
-        AXUIElementRef window = (__bridge AXUIElementRef)focused;
+        id target = standardWindowForBounds(app, front);
+        if (!target || [top()[@"id"] unsignedIntValue] != wid) { CFRelease(app); return false; }
+        AXUIElementRef window = (__bridge AXUIElementRef)target;
         if (action == 5) {
             bool ok = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute, kCFBooleanTrue) == kAXErrorSuccess;
             CFRelease(app);
@@ -3113,12 +3271,10 @@ bool rd_window_action(int pid, uint32_t wid, int action, uint32_t targetDisplay)
         AXValueRef posVal = AXValueCreate(kAXValueCGPointType, &pos);
         bool ok = posVal && AXUIElementSetAttributeValue(window, kAXPositionAttribute, posVal) == kAXErrorSuccess;
         if (posVal) CFRelease(posVal);
-        if (setSize) {
+        if (ok && setSize) {
             AXValueRef szVal = AXValueCreate(kAXValueCGSizeType, &sz);
-            if (szVal) {
-                ok = (AXUIElementSetAttributeValue(window, kAXSizeAttribute, szVal) == kAXErrorSuccess) || ok;
-                CFRelease(szVal);
-            }
+            ok = szVal && AXUIElementSetAttributeValue(window, kAXSizeAttribute, szVal) == kAXErrorSuccess;
+            if (szVal) CFRelease(szVal);
         }
         CFRelease(app);
         return ok;

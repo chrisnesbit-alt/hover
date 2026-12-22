@@ -321,7 +321,11 @@ fn infer_opened_app_from_turn(turn: &Value) -> Option<String> {
     if turn["closed_app"] == true {
         return None;
     }
-    if let Some(app) = turn["app"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(app) = turn["app"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return Some(app.to_owned());
     }
     let kind = turn["kind"].as_str().unwrap_or("");
@@ -338,7 +342,10 @@ fn infer_opened_app_from_turn(turn: &Value) -> Option<String> {
             return Some(app.to_owned());
         }
     }
-    if let Some(rest) = reply.strip_prefix("Opened ").and_then(|s| s.strip_suffix('.')) {
+    if let Some(rest) = reply
+        .strip_prefix("Opened ")
+        .and_then(|s| s.strip_suffix('.'))
+    {
         if !rest.contains(" in ") && !rest.starts_with(|c: char| c.is_ascii_digit()) {
             let candidate = rest.split(" on ").next().unwrap_or(rest).trim();
             if !candidate.is_empty() && !candidate.contains("://") {
@@ -396,8 +403,7 @@ impl Chat {
             let matches_app = turn["app"]
                 .as_str()
                 .is_some_and(|a| a.eq_ignore_ascii_case(app))
-                || infer_opened_app_from_turn(turn)
-                    .is_some_and(|a| a.eq_ignore_ascii_case(app));
+                || infer_opened_app_from_turn(turn).is_some_and(|a| a.eq_ignore_ascii_case(app));
             if matches_app {
                 if let Some(obj) = turn.as_object_mut() {
                     obj.insert("closed_app".into(), json!(true));
@@ -446,7 +452,13 @@ fn parse_window_procedure_with_hint(
         let app = navigation::installed_application(rest.trim())?;
         return Some(WindowProcedure::Hide(app));
     }
-    for verb in ["close out of ", "close out ", "close down ", "close ", "quit "] {
+    for verb in [
+        "close out of ",
+        "close out ",
+        "close down ",
+        "close ",
+        "quit ",
+    ] {
         if let Some(rest) = core.strip_prefix(verb) {
             if let Some(app) = resolve_close_app(rest) {
                 return Some(WindowProcedure::Close(app));
@@ -997,10 +1009,7 @@ mod tests {
         let refused = engine
             .run("yolo-refused".into(), "close Finder".into(), Origin::Voice)
             .await;
-        assert!(refused
-            .unwrap_err()
-            .to_string()
-            .contains("protected app"));
+        assert!(refused.unwrap_err().to_string().contains("protected app"));
     }
 
     #[test]

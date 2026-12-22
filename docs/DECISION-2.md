@@ -110,9 +110,11 @@ The held-out screens were written by an independent pass from a written brief af
 | Set | Local rules only | With the Decision 2 intent check |
 | --- | --- | --- |
 | Development sets (120 requests) | 92 of 120 | 114 of 120 |
-| Held-out, 60 requests, scored once | 26 of 60 | 57 of 60 |
+| Historical routing run, 60 requests including six repeats | 26 of 60 | 57 of 60 |
 
-Local rules match the phrasings they were written for. On fresh wording they recognize under half of the requests. Asking Decision 2 what a request means, from a fixed list of intents that each map to an existing procedure, is what makes ordinary phrasing work. No forbidden route was taken in either mode on the held-out set.
+### Routing test overlap
+
+These historical counts describe the original runs. They cannot establish accuracy on new wording or on the current release. After lowercasing and stripping final punctuation, six requests in the second routing set match earlier inputs. S14, S22, S25, S35 and S42 match R13, R20, R23, R33 and R39 respectively. S19 matches H21. The first routing set also repeats H39 in R48. The original fixtures remain unchanged so the runs can be inspected.
 
 ## Reproduce
 

@@ -56,6 +56,12 @@ pub fn preview(request: &str, context: Context) -> Preview {
             );
         }
     }
+    if chrome::named_tab(request).is_some() {
+        return Preview {
+            reads_screen: true,
+            ..fixed("browser.close_named_tab", "")
+        };
+    }
     let command = workflow::command(request);
     let goal = match &command {
         Some(workflow::Command::Save(name)) => {

@@ -1,6 +1,7 @@
 # Build and runtime artifacts
 /node_modules/
 /dist/
+/phone-dist/
 /release/
 /artifacts/
 /dependency-sources/

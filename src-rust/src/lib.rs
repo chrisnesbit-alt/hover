@@ -10,6 +10,7 @@ pub mod guard;
 pub mod mcp;
 pub mod model;
 pub mod navigation;
+pub mod phone;
 pub mod platform;
 pub mod providers;
 pub mod settings;

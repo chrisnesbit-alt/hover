@@ -25,6 +25,14 @@ static CFMachPortRef localPort(CGEventTapLocation location, CGEventTapPlacement 
     return CFMachPortCreate(NULL, unusedMessage, NULL, NULL);
 }
 
+static AXError fixtureAttribute(AXUIElementRef el, CFStringRef key, CFTypeRef *value) {
+    NSDictionary *attrs = (__bridge NSDictionary *)el;
+    id result = attrs[(__bridge NSString *)key];
+    if (!result) return kAXErrorNoValue;
+    *value = CFBridgingRetain(result);
+    return kAXErrorSuccess;
+}
+#define AXUIElementCopyAttributeValue fixtureAttribute
 #define AXIsProcessTrusted() accessibilityGranted
 #define CGPreflightListenEventAccess() inputGranted
 #define CGPreflightScreenCaptureAccess() false
@@ -62,9 +70,63 @@ static void attachAndLose(bool disable, bool fail) {
     assert(pauses == before + 1 + (disable && !fail));
 }
 
+static void checkWindows(void) {
+    assert(rd_window_private(1, 0, 0, 400, 300));
+    assert(browserWindowIsPrivate(NULL));
+    NSMutableArray *controls = [NSMutableArray array];
+    CGPoint pos = CGPointMake(50, 100);
+    CGSize size = CGSizeMake(400, 300);
+    NSDictionary *window = @{
+        @"AXRole": @"AXWindow", @"AXSubrole": @"AXStandardWindow", @"AXChildren": controls,
+        @"AXPosition": CFBridgingRelease(AXValueCreate(kAXValueCGPointType, &pos)),
+        @"AXSize": CFBridgingRelease(AXValueCreate(kAXValueCGSizeType, &size))
+    };
+    AXUIElementRef win = (__bridge AXUIElementRef)window;
+    assert(browserWindowIsPrivate(win));
+    for (int i = 0; i < 150; i++) [controls addObject:@{@"AXRole": @"AXButton"}];
+    assert(!browserWindowIsPrivate(win));
+    [controls addObject:@{@"AXRole": @"AXButton", @"AXDescription": @"Incognito"}];
+    assert(browserWindowIsPrivate(win));
+    [controls removeLastObject];
+    while (controls.count < 512) [controls addObject:@{@"AXRole": @"AXButton"}];
+    assert(browserWindowIsPrivate(win));
+    NSMutableArray *windows = [NSMutableArray arrayWithObject:window];
+    NSDictionary *app = @{@"AXWindows": windows};
+    AXUIElementRef owner = (__bridge AXUIElementRef)app;
+    NSDictionary *front = @{@"bounds": box((CGRect){pos, size})};
+    assert(standardWindowForBounds(owner, front) == window);
+    NSDictionary *other = @{@"bounds": box(CGRectMake(600, 100, 400, 300))};
+    assert(!standardWindowForBounds(owner, other));
+    [windows addObject:window];
+    assert(!standardWindowForBounds(owner, front));
+}
+
 int main(void) {
     @autoreleasepool {
+        checkWindows();
         alarm(8);
+        pid_t target = getpid() + 1, other = getpid() + 2;
+        assert(floatingPanelNeedsProof(NSFloatingWindowLevel, other, target));
+        assert(!floatingPanelNeedsProof(NSNormalWindowLevel, other, target));
+        assert(!floatingPanelNeedsProof(NSFloatingWindowLevel, target, target));
+        assert(!floatingPanelNeedsProof(NSFloatingWindowLevel, getpid(), target));
+        assert(!floatingPanelNeedsProof(NSFloatingWindowLevel, 0, target));
+        CGRect display = CGRectMake(0, 0, 3840, 1080);
+        NSString *dock = @"com.apple.dock", *path = @"/System/Library/CoreServices/Dock.app";
+        assert(requiresSystemHitTest(20, display, display, dock, path));
+        assert(!requiresSystemHitTest(20, CGRectInset(display, 1, 0), display, dock, path));
+        assert(!requiresSystemHitTest(20, display, display, dock, @"/tmp/Dock.app"));
+        assert(!requiresSystemHitTest(20, display, display, @"other", path));
+        assert(!requiresSystemHitTest(21, display, display, dock, path));
+        assert(!requiresSystemHitTest(20, CGRectZero, CGRectZero, dock, path));
+        NSString *nc = @"com.apple.notificationcenterui";
+        NSString *ncPath = @"/System/Library/CoreServices/NotificationCenter.app";
+        assert(requiresSystemHitTest(21, display, display, nc, ncPath));
+        assert(requiresSystemHitTest(23, display, display, nc, ncPath));
+        assert(!requiresSystemHitTest(23, CGRectInset(display, 1, 0), display, nc, ncPath));
+        assert(!requiresSystemHitTest(23, display, display, nc, @"/tmp/NotificationCenter.app"));
+        assert(!requiresSystemHitTest(23, display, display, @"other", ncPath));
+        assert(!requiresSystemHitTest(22, display, display, nc, ncPath));
         rd_listen(pauseTask);
         assert(!created && !rd_drive_ready() && !(rd_permissions() & 22));
         inputGranted = failCreate = true;

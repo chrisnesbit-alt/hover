@@ -23,6 +23,9 @@ struct Device {
     switched_browser: bool,
     transient_blank: bool,
     grok: bool,
+    textedit: bool,
+    typed: AtomicBool,
+    text_result: Option<&'static str>,
     pending_post_frames: AtomicUsize,
     leave_after_first: bool,
     browser_fixture: Option<(&'static str, Vec<BrowserLink>)>,
@@ -72,6 +75,13 @@ impl DesktopDriver for Device {
             );
             assert_eq!(self.window.writes.load(SeqCst), 0);
         }
+        if self.textedit {
+            self.typed.store(
+                matches!(&action.gesture,
+                Gesture::Type { text, submit: false } if text == "hello from Hover"),
+                SeqCst,
+            );
+        }
         self.window.dispatch(w, action, lock, t)
     }
     fn observe(&self, pixels: bool) -> Result<Frame> {
@@ -80,6 +90,31 @@ impl DesktopDriver for Device {
             self.window.moved.store(true, SeqCst);
         }
         let mut f = self.window.observe(pixels)?;
+        if self.textedit {
+            f.window.app = "TextEdit".into();
+            if self.window.moved.load(SeqCst) {
+                f.window.id += 1;
+            }
+            f.window.title = "Fixture.txt".into();
+            f.source = "Accessibility (OCR unavailable)".into();
+            f.targets = vec![Target {
+                role: "AXTextArea".into(),
+                label: "Text field".into(),
+                editable: true,
+                rect: Rect {
+                    x: 0.,
+                    y: 32.,
+                    w: 656.,
+                    h: 384.,
+                },
+                ..Default::default()
+            }];
+            if self.typed.load(SeqCst) {
+                if let Some(value) = self.text_result {
+                    f.field_values.push(value.into());
+                }
+            }
+        }
         if self.changing_content && self.destinations.lock().unwrap().is_empty() {
             f.spans.push(Span {
                 text: format!("Row {read}"),
@@ -1030,6 +1065,45 @@ async fn unstructured_pages_use_only_observed_link_ids() {
 }
 
 #[tokio::test]
+async fn first_results_exclude_navigation_and_unstructured_links() {
+    let mut links = vec![
+        BrowserLink {
+            navigation: true,
+            ..browser_link("https://board.example/home", "Home", 0, true)
+        },
+        browser_link("https://board.example/help", "Help", 0, false),
+    ];
+    let urls = [
+        "https://board.example/a",
+        "https://board.example/b",
+        "https://board.example/c",
+        "https://board.example/d",
+    ];
+    for url in urls {
+        links.push(browser_link(url, "Result", 0, true));
+    }
+    let lab = Scenario::new(
+        Device {
+            browser_fixture: Some(("https://board.example/search", links)),
+            ..Default::default()
+        },
+        vec![],
+        screen(),
+    );
+    *lab.rt.mode.lock().unwrap() = Mode::Yolo;
+    let result = lab
+        .run("Open the first three results in new tabs")
+        .await
+        .unwrap();
+    assert_eq!(result["opened"], 3);
+    let opened = lab.d.destinations.lock().unwrap();
+    assert_eq!(
+        opened.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(),
+        urls[..3]
+    );
+}
+
+#[tokio::test]
 async fn all_links_on_the_current_page_skip_credential_and_non_web_destinations() {
     let source = "http://board.example/search";
     let valid = "https://docs.example/guide#start";
@@ -1756,6 +1830,29 @@ async fn untrusted_or_protected_views_never_reach_the_planner() {
     assert_eq!(lab.screens(), [true]);
 }
 #[tokio::test]
+async fn interrupted_approval_rechecks_the_planner_target_before_input() {
+    for moved in [false, true] {
+        let lab = Scenario::steps(
+            TestWindow {
+                external: true,
+                ..Default::default()
+            },
+            vec![click("Send Email"), done()],
+        );
+        let job = lab.start("Please click Send Email", Origin::Voice);
+        interrupt_after_approval(&lab.rt, &lab.d.window, lab.review().await).await;
+        lab.d.window.moved.store(moved, SeqCst);
+        assert!(lab.rt.resume());
+        let result = tokio::time::timeout(Duration::from_secs(4), job)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.is_ok(), !moved, "{result:?}");
+        assert_eq!(lab.clicks(), usize::from(!moved));
+    }
+}
+
+#[tokio::test]
 async fn approval_is_bound_to_the_screen_seen_by_the_planner() {
     let lab = Scenario::steps(
         TestWindow {
@@ -2359,6 +2456,21 @@ async fn saved_browser_workflow_resolves_fresh_links_and_keeps_follow_up_in_scop
 }
 
 #[tokio::test]
+async fn an_accepted_shortcut_alone_does_not_verify_a_screen_change() {
+    let lab = Scenario::new(
+        Device {
+            shortcut_tabs: Some(Mutex::default()),
+            ..Default::default()
+        },
+        vec![],
+        screen(),
+    );
+    let result = lab.run("Scroll down").await.unwrap();
+    assert_eq!(lab.clicks(), 1);
+    assert_eq!(result["verified"], false);
+}
+
+#[tokio::test]
 async fn new_tab_requires_one_stable_addition_in_the_original_window() {
     for (tabs, verified) in [
         (vec![vec![1], vec![1], vec![1, 2], vec![2, 1]], true),
@@ -2464,5 +2576,72 @@ async fn named_app_switch_avoids_the_changing_source_and_checks_the_destination(
                 assert_eq!(result.unwrap()["verified"], true);
             }
         }
+    }
+}
+
+fn textedit(result: Option<&'static str>) -> Scenario {
+    Scenario::new(
+        Device {
+            textedit: true,
+            text_result: result,
+            ..Default::default()
+        },
+        vec![click("Text field"), done()],
+        screen(),
+    )
+}
+
+#[tokio::test]
+async fn textedit_literal_insertion() {
+    for goal in [
+        "Type hello from Hover",
+        "Write the words hello from Hover in this TextEdit document",
+    ] {
+        let lab = textedit(Some("hello from Hover"));
+        let job = lab.start(goal, Origin::Local);
+        let card = lab.review().await;
+        assert_eq!(card.label, "Type in Text field");
+        assert!(card.details.contains("hello from Hover"));
+        assert_eq!(lab.clicks(), 0);
+        interrupt_after_approval(&lab.rt, &lab.d.window, card).await;
+        assert!(lab.rt.resume());
+        let result = job.await.unwrap().unwrap();
+        assert_eq!(result["verified"], true);
+        assert_eq!(lab.clicks(), 1);
+        assert!(lab.d.typed.load(SeqCst));
+        assert!(lab.screens().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn textedit_rejects_cancellation_or_window_switch_before_input() {
+    for approve in [false, true] {
+        let lab = textedit(Some("hello from Hover"));
+        let job = lab.start("Type hello from Hover", Origin::Local);
+        let card = lab.review().await;
+        if approve {
+            lab.d.window.moved.store(true, SeqCst);
+        }
+        lab.rt.respond(&card.nonce, approve).unwrap();
+        assert!(job.await.unwrap().is_err());
+        assert_eq!(lab.clicks(), 0);
+    }
+}
+
+#[tokio::test]
+async fn textedit_never_retries_or_accepts_an_unrelated_edit() {
+    for value in [None, Some("different")] {
+        let lab = textedit(value);
+        let job = lab.start("Type hello from Hover", Origin::Local);
+        let card = lab.review().await;
+        lab.rt.respond(&card.nonce, true).unwrap();
+        assert!(job
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("confirm a change"));
+        assert_eq!(lab.clicks(), 1);
+        assert!(lab.d.typed.load(SeqCst));
     }
 }

@@ -96,6 +96,7 @@ const fixtures = (opts = 'light') => {
       gemini_locale: '',
       duplex_voice: 'Fola',
       mic: '',
+      start_muted: false,
       local_url: 'http://127.0.0.1:11434/v1',
       local_model: 'test',
       compatible_url: 'https://example.org/v1',
@@ -142,6 +143,7 @@ const fixtures = (opts = 'light') => {
   }
   const calls = []
   let saved = [],
+    phone = false,
     bridge = false,
     access = null
   let activeChat = 1, lastChat = 1
@@ -154,7 +156,7 @@ const fixtures = (opts = 'light') => {
   const fire = (kind, payload) => {
     for (const id of listeners) callbacks[id]({ payload: { kind, payload: structuredClone(payload) } })
   }
-  window.lab = { calls, fire, state, step, card, signed: new Set(), tests: [] }
+  window.lab = { disconnectPhone: () => { phone = false }, calls, fire, state, step, card, signed: new Set(), tests: [] }
   let pendingLogin, resolveLogin, rejectLogin
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: surface } },
@@ -287,6 +289,10 @@ const fixtures = (opts = 'light') => {
       }
       if (op === 'client_command')
         return { command: '/Applications/Hover.app/Contents/MacOS/reflexdesk', args: ['mcp'] }
+      if (op === 'phone') {
+        if (data.action !== 'status' && data.action !== 'show') phone = data.action === 'start'
+        return { active: phone, paired: false, port: 17214, code: data.action === 'show' ? 'ABCDEF123456' : null }
+      }
       if (op === 'bridge') {
         if (data.enabled) access = data.access
         if (data.enabled != null) bridge = data.enabled
@@ -360,6 +366,8 @@ const fixtures = (opts = 'light') => {
           })
         return { url: document.querySelector('#canvas').toDataURL() }
       }
+      if (op === 'set_fish_voice' && lab.pauseSwitch)
+        return new Promise((resolve) => { lab.finishSwitch = resolve })
       if (op === 'voice_open') return { id: data.id }
       if (['new_chat', 'switch_chat', 'clear_chat'].includes(op)) {
         chatTurns.set(activeChat, op === 'clear_chat' ? [] : currentTurns())
@@ -895,6 +903,9 @@ const run = async (engine) => {
         assert(await page.isVisible('.telemetry'))
         assert.equal(await page.innerText('#total'), '574')
         await snap('session-inspect')
+        await emit('run_error', { req_id: 'blocked-window', message: 'A different app is covering this control' })
+        assert.match(await page.locator('#answer .stop-help').innerText(), /overlapping panels/)
+        await snap('covered-control-help')
         await action('details-pane')
         await action('replay')
         await action('replay')
@@ -957,6 +968,58 @@ const run = async (engine) => {
         for (const p of ['planner', 'voice', 'permissions', 'keys', 'integrations']) {
           await click('[data-panel="' + p + '"]')
           await snap('connections-' + p)
+          if (p === 'voice') {
+            const opens = (await calls('voice_open')).length
+            await page.evaluate(() => {
+              const original = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices')
+              const Context = window.AudioContext
+              lab.stopCount = 0
+              const track = { addEventListener() {}, stop() { lab.stopCount++ } }
+              Object.defineProperty(navigator, 'mediaDevices', {
+                configurable: true,
+                value: {
+                  enumerateDevices: async () => [],
+                  getUserMedia: async () => {
+                    if (lab.deny) throw new DOMException('Denied', 'NotAllowedError')
+                    return { getTracks: () => [track], getAudioTracks: () => [track] }
+                  },
+                },
+              })
+              window.AudioContext = class {
+                async resume() {}
+                async close() {}
+                sampleRate = 48000
+                createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+                createAnalyser() {
+                  return { frequencyBinCount: 512, disconnect() {}, getFloatTimeDomainData(x) { x.fill(.0625) } }
+                }
+              }
+              lab.restoreMic = () => {
+                window.AudioContext = Context
+                if (original) Object.defineProperty(navigator, 'mediaDevices', original)
+                else delete navigator.mediaDevices
+              }
+              document.querySelector('#check-input').click()
+            })
+            assert.equal(await page.innerText('#check-input'), 'Test mic')
+            await page.locator('#notice').waitFor({ state: 'hidden' })
+            await click('#check-input')
+            await page.waitForSelector('.mic-level[aria-valuenow="63"]')
+            await snap('mic-check')
+            await click('#check-input')
+            assert.equal(await page.evaluate(() => lab.stopCount), 1)
+            await page.evaluate(() => { lab.deny = true })
+            await click('#check-input')
+            await page.waitForSelector('#mic-settings')
+            await page.evaluate(() => { lab.deny = false })
+            await click('#check-input')
+            await page.waitForSelector('.mic-level[aria-valuenow="63"]')
+            await click('#choose-permissions')
+            assert.equal(await page.evaluate(() => lab.stopCount), 2)
+            await page.evaluate(() => lab.restoreMic())
+            await click('#choose-voice')
+            assert.equal((await calls('voice_open')).length, opens)
+          }
           if (p === 'permissions') {
             for (const [canReveal, monitor, visible] of [[true, false, true], [false, false, false], [true, true, false]]) {
               await page.evaluate(([canReveal, monitor]) => {
@@ -1113,6 +1176,31 @@ const run = async (engine) => {
         assert.equal(await page.isDisabled('#client_yolo'), true)
         assert.deepEqual((await calls('bridge')).at(-1).data.access, { desktop: false, research: true })
         await snap('bridge-access')
+        await click('#phone-toggle')
+        await page.waitForSelector('#phone-command')
+        await page.locator('#phone-panel').evaluate((panel) => panel.scrollIntoView({ block: 'center' }))
+        await snap('phone-setup')
+        await page.locator('#phone-panel').screenshot({
+          path: join(out, name + '-phone-panel.png'),
+          animations: 'disabled',
+        })
+        assert.match(await page.textContent('#phone-command'), /127\.0\.0\.1:17214/)
+        assert.equal(await page.textContent('#phone-code'), '')
+        await click('#phone-reveal')
+        await page.waitForFunction(() => document.querySelector('#phone-code').textContent === 'ABCD EF12 3456')
+        await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+        assert.equal(await page.textContent('#phone-code'), '')
+        await page.evaluate(() => window.lab.disconnectPhone())
+        await page.waitForSelector('#phone-cleanup')
+        assert.match(await page.textContent('#phone-cleanup'), /Ctrl\+C/)
+        await click('#phone-dismiss')
+        assert(await page.isHidden('#phone-cleanup'))
+        await click('#phone-toggle')
+        await page.waitForSelector('#phone-setup')
+        await click('#phone-toggle')
+        await page.waitForSelector('#phone-setup', { state: 'hidden' })
+        await page.waitForSelector('#phone-cleanup')
+        await click('#phone-dismiss')
         await action('config')
         await page.waitForSelector('#config-text')
         for (const format of ['desktop', 'editor', 'toml', 'command']) {
@@ -1571,7 +1659,7 @@ const run = async (engine) => {
           )
           const resize = (await calls('resize_widget')).at(-1).data
           assert.equal(resize.view, 'compact')
-          assert(resize.width >= 100 && resize.width <= 332)
+          assert(resize.width >= 100 && resize.width <= 392)
           await size(resize.width, 72)
           assert(await page.isVisible('.task-mark'))
           assert(await page.isHidden('#goal'))
@@ -1783,7 +1871,7 @@ const run = async (engine) => {
           await bar()
         }
         await action('desktop-access')
-        await size(472, 204)
+        await size(472, 246)
         assert(await page.isVisible('[data-action=enable-screen]'))
         await snap('widget-setup')
         await page.evaluate(() => {
@@ -2150,6 +2238,27 @@ const run = async (engine) => {
         assert.equal(await page.innerText('.status'), 'Listening')
         assert.equal(await page.innerText('.live-service'), 'Gemini Live')
         await snap('widget-compact-voice')
+        await action('mute')
+        await pill()
+        const hold = page.locator('.hold-talk')
+        await hold.waitFor()
+        await snap('widget-hold-to-talk')
+        await hold.hover()
+        await page.mouse.down()
+        assert.equal(await page.innerText('.status'), 'Listening')
+        await page.mouse.move(1, 1)
+        await page.mouse.up()
+        assert.equal(await page.innerText('.status'), 'Muted')
+        await hold.focus()
+        await page.keyboard.down('Space')
+        assert.equal(await page.innerText('.status'), 'Listening')
+        await emit('widget_blur', {})
+        assert.equal(await page.innerText('.status'), 'Muted')
+        await page.keyboard.up('Space')
+        await action('mute')
+        await pill()
+        assert.equal(await page.innerText('.status'), 'Listening')
+        checks.push(name + ' timed local microphone test and hold to talk release on blur')
         await emit('research_start', {req_id:'lookup'})
         await pill()
         assert(await page.isVisible('.live-fire'))
@@ -2201,6 +2310,23 @@ const run = async (engine) => {
         ])
         assert(await page.isHidden('[data-action=stop]'))
         checks.push(name + ' voice streaming, interruption, stale sessions, receipts and capture release')
+        await page.evaluate(() => {
+          lab.state.prefs.voice = 'fish_realtime'
+          lab.state.prefs.start_muted = true
+          lab.fire('settings', lab.state)
+          lab.pauseSwitch = true
+        })
+        await emit('voice_toggle', {})
+        await page.waitForFunction(() => lab.calls.filter((c) => c.op === 'voice_open').length === 2)
+        const id = (await calls('voice_open')).at(-1).data.id
+        await emit('fish_voice_restart', { id, voice: 'b'.repeat(32), reqId: 'switch' })
+        await page.waitForFunction(() => !!lab.finishSwitch)
+        await emit('halt', {})
+        await page.evaluate(() => lab.finishSwitch())
+        await page.waitForFunction(() => lab.calls.some((c) => c.op === 'ack' && c.data.reqId === 'switch'))
+        assert.equal((await calls('ack')).at(-1).data.acked, false)
+        assert.equal((await calls('voice_open')).length, 2)
+        checks.push(name + ' stop during a Fish voice change prevents reopening the mic')
       } else if (surface === 'confirm') {
         assert(await page.locator('[data-action=cancel]').evaluate((el) => el === document.activeElement))
         assert.equal(
@@ -2234,7 +2360,17 @@ const run = async (engine) => {
         await snap('confirm-long')
         await page.keyboard.press('Escape')
         assert.equal((await calls('review')).at(-1).data.allow, false)
-        checks.push(name + ' confirm trusted input, cancel and nonce')
+        await page.evaluate(() => lab.fire('review', { ...lab.card, nonce: 'keyboard' }))
+        assert(await page.locator('[data-action=cancel]').evaluate((el) => el === document.activeElement))
+        await page.keyboard.press(name === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab')
+        const approve = page.locator('[data-action=approve]')
+        assert(await approve.evaluate((el) => el === document.activeElement))
+        assert.match(await approve.getAttribute('title'), /choose Resume/)
+        assert.equal(await approve.getAttribute('aria-description'), await approve.getAttribute('title'))
+        assert.equal((await calls('review')).length, 2)
+        await page.keyboard.press('Space')
+        assert.deepEqual((await calls('review')).at(-1).data, { nonce: 'keyboard', allow: true })
+        checks.push(name + ' confirm trusted pointer and keyboard input, cancel and nonce')
       } else {
         await page.evaluate(() => lab.fire('focus_target', lab.step))
         await snap('reticle')

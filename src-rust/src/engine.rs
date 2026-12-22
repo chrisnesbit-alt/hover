@@ -24,6 +24,7 @@ use tokio::sync::{oneshot, Notify};
 use uuid::Uuid;
 
 mod agent;
+mod chrome;
 mod codex_thread;
 mod discovery;
 pub(crate) use discovery::deep_research_topic;
@@ -71,29 +72,29 @@ pub(crate) fn save_transcript_request(goal: &str) -> bool {
     static VERB: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(?:save|export|write|dump|download)\b").unwrap()
     });
-    static EXPLICIT_TRANSCRIPT: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| {
+    static EXPLICIT_TRANSCRIPT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+        || {
             regex::Regex::new(
                 r"(?i)\b(?:transcript|chat\s+history|chat\s+log|conversation\s+history|conversation\s+log|voice\s+history|voice\s+transcript)\b",
             )
             .unwrap()
-        });
+        },
+    );
     static OUR_CHAT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"(?i)\b(?:this|our|the|my|current|hover'?s?)\s+(?:chat|conversation|voice\s+chat|dialogue|discussion)\b",
         )
         .unwrap()
     });
-    static OTHER_APP_OR_DEST: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| {
-            regex::Regex::new(concat!(
+    static OTHER_APP_OR_DEST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
                 r"(?i)\b(?:slack|discord|whatsapp|imessage|messages|telegram|teams|zoom|",
                 r"chatgpt|claude|grok|safari|chrome|firefox|browser|gmail|notion|notes|",
                 r"desktop|documents|google\s+drive|dropbox|icloud|clipboard|spreadsheet|csv|pdf|workflow)\b",
                 r"|\bto\s+(?:my\s+|the\s+)?(?:email|mail)\b"
             ))
             .unwrap()
-        });
+    });
     static DEST_OR_FMT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(?:downloads?|txt|text\s+file|\.txt)\b").unwrap()
     });
@@ -316,7 +317,7 @@ pub fn understand(intent: &str, confidence: f64, plan: bool, said: &str) -> Unde
     out
 }
 
-fn review_expiry() -> i64 {
+pub(crate) fn review_expiry() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
         + REVIEW_TTL as i64 * 1000
 }
@@ -331,6 +332,7 @@ struct Pending {
 }
 #[derive(Clone, Copy)]
 enum DirectTool<'a> {
+    PhoneButton,
     Image {
         ratio: &'a str,
         size: &'a str,
@@ -344,6 +346,12 @@ enum DirectTool<'a> {
         display: u32,
     },
 }
+// Phone requests can name one button. They never enter the model planner.
+enum DesktopPlan<'a> {
+    Steps(&'a [Step]),
+    PhoneButton(&'a Step),
+}
+
 struct Run<'a> {
     id: String,
     ticket: u64,
@@ -1537,7 +1545,7 @@ impl Runtime {
             }
             _ => "",
         };
-        json!({"prefs":p,"executor":p.executor(),"settings_id":signature(&p),"keys":k.status(),"sources":k.sources(),"router_key":k.present("openrouter"),"local_key_tested":k.tested_local_key(&p).is_some(),"mode":*self.mode.lock().unwrap(),"state":self.lock.state(),
+        json!({"prefs":p,"settings_recovery":p.recovery,"executor":p.executor(),"settings_id":signature(&p),"keys":k.status(),"sources":k.sources(),"router_key":k.present("openrouter"),"local_key_tested":k.tested_local_key(&p).is_some(),"mode":*self.mode.lock().unwrap(),"state":self.lock.state(),
                "permissions":self.device.permissions(),"cost":self.store.today().unwrap_or_default(),"claude_token":k.present("claude"),"needs":needs,"appearance":crate::theme::appearance(p.theme)})
     }
     pub async fn interruptible<T>(
@@ -1612,7 +1620,26 @@ impl Runtime {
         self.changed.notify_waiters();
         Ok(())
     }
-    fn dismiss(&self, t: u64) {
+    /// Show the local approval card for the run that holds `ticket` and wait
+    /// for the answer. Only `respond` can give one.
+    pub(crate) async fn ask_review(&self, ticket: u64, card: Review) -> Result<Instant> {
+        let deadline = Instant::now() + Duration::from_secs(REVIEW_TTL);
+        let (tx, rx) = oneshot::channel();
+        ensure!(self.lock.reviewing(ticket), "Run paused or stopped");
+        *self.pending.lock().unwrap() = Some(Pending {
+            card: card.clone(),
+            ticket,
+            created: Instant::now(),
+            answer: tx,
+        });
+        self.event("review", json!(card));
+        let approved = tokio::time::timeout_at(deadline.into(), rx)
+            .await
+            .context("Approval timed out")??;
+        ensure!(approved, "Action cancelled");
+        Ok(deadline)
+    }
+    pub(crate) fn dismiss(&self, t: u64) {
         let mut pending = self.pending.lock().unwrap();
         if pending.as_ref().is_some_and(|v| v.ticket == t) {
             pending.take();
@@ -1626,12 +1653,26 @@ impl Runtime {
             self.changed.notify_waiters();
         }
     }
-    async fn acquire_run_slot(&self, id: &str, hands_off: bool) -> Result<(u64, Mode, Prefs)> {
+    /// Wait briefly for a closing task, then claim the only run slot.
+    /// `allowed` checks the mode and preferences that the run will use.
+    /// `stopped` reports a stop received since the request arrived. It is read
+    /// on every pass, and again after the claim, so a stop during the wait
+    /// never lets the run begin.
+    async fn acquire_run_slot(
+        &self,
+        id: &str,
+        hands_off: bool,
+        allowed: impl Fn(Mode, &Prefs) -> Result<()>,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(u64, Mode, Prefs)> {
         let started = Instant::now();
         let mut stale_since: Option<Instant> = None;
         loop {
+            ensure!(!stopped(), "Stopped");
             {
                 let mode = self.mode.lock().unwrap();
+                let prefs = self.preferences();
+                allowed(*mode, &prefs)?;
                 let mut recent = self.recent.lock().unwrap();
                 ensure!(!recent.iter().any(|r| r == id), "Duplicate request");
                 let mut active = self.active.lock().unwrap();
@@ -1650,6 +1691,10 @@ impl Runtime {
                 }
                 if active.is_none() {
                     if let Some(t) = self.lock.begin() {
+                        if stopped() {
+                            self.lock.finish(t);
+                            bail!("Stopped");
+                        }
                         if hands_off {
                             self.lock.hands_off(t);
                         }
@@ -1658,7 +1703,7 @@ impl Runtime {
                             recent.pop_front();
                         }
                         *active = Some(t);
-                        return Ok((t, *mode, self.preferences()));
+                        return Ok((t, *mode, prefs));
                     }
                 }
             }
@@ -1755,6 +1800,7 @@ impl Runtime {
             "Sensitive or untrusted text cannot be stored or searched"
         );
         let vec = if p.embedding && !q.is_empty() {
+            p.require_network()?;
             providers::embedding(&self.http, &k, q).await?
         } else {
             vec![]
@@ -1862,6 +1908,17 @@ impl Runtime {
         self.display_for_window(window.window.into(), window.pid)
             .await
     }
+    pub(crate) async fn phone_button(&self, id: String, label: String) -> Result<Value> {
+        self.run_inner(
+            id,
+            format!("Click {label}"),
+            Origin::Mcp,
+            Some(DirectTool::PhoneButton),
+            false,
+            None,
+        )
+        .await
+    }
     pub async fn run(&self, id: String, goal: String, origin: Origin) -> Result<Value> {
         self.run_inner(id, goal, origin, None, false, None).await
     }
@@ -1951,6 +2008,10 @@ impl Runtime {
             id.len() <= 100 && !id.is_empty() && goal.len() <= 4096 && !goal.trim().is_empty(),
             "Enter a short goal"
         );
+        // Classification can take seconds and runs before a desktop ticket
+        // exists. Observe both stop paths across that gap.
+        let mut stops = self.stop_events.subscribe();
+        let emergency = self.lock.emergencies();
         let said = goal.trim();
         let trace = Arc::new(crate::trace::Trace::default());
         // When no local rule recognizes the wording, ask the intent
@@ -1968,36 +2029,44 @@ impl Runtime {
         );
         // No local rule chose anything at all.
         let unmatched = first_look.route == "lane.model";
+        let chrome_tab = direct.is_none().then(|| chrome::named_tab(said)).flatten();
         // Explicit desktop requests already have a route. A second intent
         // guess can suppress the initial view or rewrite the task.
         let lane_bound =
             first_look.route.starts_with("lane.") && !first_look.route.starts_with("lane.desktop.");
-        let understood = if direct.is_none()
-            && origin != Origin::Mcp
-            && !save_transcript_said
-            && lane_bound
-        {
-            let (keys, prefs) = (self.secrets(), self.preferences());
-            let session = Session {
-                http: &self.http,
-                k: &keys,
-                p: &prefs,
-                store: &self.store,
+        let understood =
+            if direct.is_none() && origin != Origin::Mcp && !save_transcript_said && lane_bound {
+                let (keys, prefs) = (self.secrets(), self.preferences());
+                let session = Session {
+                    http: &self.http,
+                    k: &keys,
+                    p: &prefs,
+                    store: &self.store,
+                };
+                let context = PlanningContext {
+                    prior_turns: chat
+                        .map(|chat| chat.lock().unwrap().turns.iter().cloned().collect())
+                        .unwrap_or_default(),
+                    ..Default::default()
+                };
+                let classify = crate::trace::scope(
+                    trace.clone(),
+                    Box::pin(self.brain.understand(&session, said, &context)),
+                );
+                tokio::pin!(classify);
+                loop {
+                    let changed = self.lock.notified();
+                    ensure!(self.lock.emergencies() == emergency, "Stopped");
+                    tokio::select! {
+                        biased;
+                        _ = stops.changed() => bail!("Stopped"),
+                        _ = changed => continue,
+                        answer = &mut classify => break answer,
+                    }
+                }
+            } else {
+                None
             };
-            let context = PlanningContext {
-                prior_turns: chat
-                    .map(|chat| chat.lock().unwrap().turns.iter().cloned().collect())
-                    .unwrap_or_default(),
-                ..Default::default()
-            };
-            crate::trace::scope(
-                trace.clone(),
-                Box::pin(self.brain.understand(&session, said, &context)),
-            )
-            .await
-        } else {
-            None
-        };
         let request = understood
             .as_ref()
             .and_then(|u| u.canonical.as_deref())
@@ -2045,6 +2114,7 @@ impl Runtime {
         } else if chat.is_some()
             && direct.is_none()
             && !workflow_control
+            && chrome_tab.is_none()
             && !post_tabs::unresolved_tab_follow_up(goal)
             && post_tabs::close_request(goal).is_none()
         {
@@ -2118,8 +2188,20 @@ impl Runtime {
             && post_tabs::unresolved_tab_follow_up(goal);
         // These routes use the browser's open commands (or pure local export).
         // Mouse motion cannot interfere with their input, and each launch checks focus.
+        let phone_button = matches!(direct, Some(DirectTool::PhoneButton));
         let (ticket, mode, p) = self
-            .acquire_run_slot(&id, resume_grok || post_tabs.is_some() || save_transcript)
+            .acquire_run_slot(
+                &id,
+                resume_grok || post_tabs.is_some() || save_transcript,
+                |mode, prefs| {
+                    ensure!(
+                        !phone_button || (mode == Mode::Drive && prefs.screen && !prefs.local_only),
+                        "Phone needs Safety mode and desktop access"
+                    );
+                    Ok(())
+                },
+                || stops.has_changed().unwrap_or(true) || self.lock.emergencies() != emergency,
+            )
             .await?;
         if origin != Origin::Mcp
             && !workflow_control
@@ -2179,6 +2261,7 @@ impl Runtime {
             && !save_transcript
             && direct.is_none()
             && post_tabs.is_none()
+            && chrome_tab.is_none()
             && close_tabs.is_none()
             && !unresolved_close
             && !x_search
@@ -2225,6 +2308,7 @@ impl Runtime {
                 && (x_search
                     || grok_prompt.is_some()
                     || post_tabs.is_some()
+                    || chrome_tab.is_some()
                     || close_tabs.is_some()
                     || navigation.is_some()
                     || ordered.is_some()
@@ -2270,7 +2354,14 @@ impl Runtime {
                 if let Some(saved) = &selected_workflow {
                     job.log("workflow", &format!("Using saved workflow: {}", saved.name), "", None, None, None)?;
                 }
-                if let Some(question)=thread_prompt {
+                if let Some(DirectTool::PhoneButton) = direct {
+                    // A literal label never goes through a planner, browser or tool router.
+                    let step = Step { click: Some(ClickBinding::NamedButton), ..Step::new(goal) };
+                    job.via = "Paired phone".into();
+                    job.desktop(&ctx, DesktopPlan::PhoneButton(&step), None).await
+                }else if let Some(title)=chrome_tab {
+                    job.close_chrome_tab(&ctx,title).await
+                }else if let Some(question)=thread_prompt {
                     tokio::time::timeout(Duration::from_secs(135), job.codex_thread(&ctx,question))
                         .await.context("Codex timed out. Check the thread before retrying.")?
                 }else if let Some(DirectTool::Research{mode})=direct{
@@ -2558,9 +2649,8 @@ impl Runtime {
         }
 
         let entry_count = lines.len();
-        let stamp_fmt = time::macros::format_description!(
-            "[year]-[month]-[day]-[hour][minute][second]"
-        );
+        let stamp_fmt =
+            time::macros::format_description!("[year]-[month]-[day]-[hour][minute][second]");
         let stamp = now
             .format(&stamp_fmt)
             .unwrap_or_else(|_| "0000-00-00-000000".into());
@@ -2852,24 +2942,59 @@ impl Run<'_> {
         );
         Ok(())
     }
-    async fn review(&self, card: Review) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
-        ensure!(
-            self.engine.lock.reviewing(self.ticket),
-            "Run paused or stopped"
-        );
-        *self.engine.pending.lock().unwrap() = Some(Pending {
-            card: card.clone(),
-            ticket: self.ticket,
-            created: Instant::now(),
-            answer: tx,
-        });
-        self.engine.event("review", json!(card));
-        let approved = tokio::time::timeout(Duration::from_secs(REVIEW_TTL), rx)
+    // The approval belongs to the original target. Physical input can pause
+    // a run while the OS is focusing or scanning. Wait for explicit Resume
+    // and start those checks over, even if Resume arrived during the scan.
+    // Dispatch stays outside this loop: never repeat a possibly sent action.
+    async fn before_input(
+        &mut self,
+        window: &WindowInfo,
+        action: &Action,
+        approval_deadline: Option<Instant>,
+        verify: impl Fn(&Frame) -> Result<()>,
+    ) -> Result<Frame> {
+        let check = async {
+            let engine = self.engine;
+            loop {
+                self.ready().await?;
+                let sequence = engine.lock.sequence();
+                let dev = engine.device.clone();
+                let pinned = window.clone();
+                tokio::task::spawn_blocking(move || dev.focus(&pinned)).await??;
+                let visual = matches!(action.target.role.as_str(), "grid" | "ocr");
+                let latest = self
+                    .agent_observation(visual, Some((window.pid, window.id)))
+                    .await?;
+                ensure!(!guard::private_frame(&latest), "Protected window excluded");
+                verify(&latest)?;
+                let validation = platform::validate(&latest, action, &engine.lock, self.ticket);
+                if !engine.lock.live(self.ticket) || engine.lock.sequence() != sequence {
+                    continue;
+                }
+                validation?;
+                self.check_drive_mode()?;
+                return Ok(latest);
+            }
+        };
+        if let Some(deadline) = approval_deadline {
+            let frame = tokio::time::timeout_at(deadline.into(), check)
+                .await
+                .context("Approval expired. Repeat the task.")??;
+            ensure!(
+                Instant::now() < deadline,
+                "Approval expired. Repeat the task."
+            );
+            Ok(frame)
+        } else {
+            check.await
+        }
+    }
+    async fn review(&self, card: Review) -> Result<Instant> {
+        let deadline = self.engine.ask_review(self.ticket, card).await?;
+        tokio::time::timeout_at(deadline.into(), self.ready())
             .await
-            .context("Approval timed out")??;
-        ensure!(approved, "Action cancelled");
-        self.ready().await
+            .context("Approval expired. Repeat the task.")??;
+        Ok(deadline)
     }
     async fn process(
         &mut self,
@@ -3048,13 +3173,17 @@ impl Run<'_> {
                                     .then(snapshot)
                                     .flatten();
                                 dev.dispatch(&win, &action, &lock, t)?;
-                                Ok(!new_tab
-                                    || before
+                                Ok(new_tab
+                                    && before
                                         .is_some_and(|ids| post_tabs::one_new_tab(&ids, snapshot)))
                             })
                             .await??;
                             if !confirmed {
-                                let msg = "Sent the new-tab shortcut once. I couldn’t confirm exactly one new tab in the original window. Check the tab bar before trying again.";
+                                let msg = if new_tab {
+                                    "Sent the new-tab shortcut once. I couldn’t confirm exactly one new tab in the original window. Check the tab bar before trying again."
+                                } else {
+                                    "Sent the shortcut once. Check the active window to confirm the result."
+                                };
                                 self.log("unverified", msg, "Direct procedure", None, None, None)?;
                                 return Ok(json!({"answer":msg,"message":msg,"verified":false}));
                             }
@@ -3274,7 +3403,8 @@ impl Run<'_> {
                     "Incomplete or oversized plan"
                 );
                 engine.event("plan",json!({"req_id":self.id,"steps":steps.iter().map(|s|c.k.redactor.display(&s.goal)).collect::<Vec<_>>()}));
-                self.desktop(c, &steps, initial_view).await
+                self.desktop(c, DesktopPlan::Steps(&steps), initial_view)
+                    .await
             }
             Lane::DirectToolWorkspace => {
                 let lower = goal.to_lowercase();
@@ -3381,9 +3511,13 @@ impl Run<'_> {
     async fn desktop(
         &mut self,
         c: &Session<'_>,
-        steps: &[Step],
+        plan: DesktopPlan<'_>,
         mut cached: Option<Frame>,
     ) -> Result<Value> {
+        let steps = match plan {
+            DesktopPlan::Steps(steps) => steps,
+            DesktopPlan::PhoneButton(step) => std::slice::from_ref(step),
+        };
         let engine = self.engine;
         let mut previous: Option<String> = None;
         let mut verified_steps = 0;
@@ -3441,10 +3575,20 @@ impl Run<'_> {
                 };
                 self.ready().await?;
                 let mut now = Instant::now();
-                let mut pick = engine
-                    .brain
-                    .choose(c, &f, s, previous.as_deref(), false)
-                    .await?;
+                let mut pick = if matches!(plan, DesktopPlan::PhoneButton(_)) {
+                    let targets = s.click_candidates(&f)?;
+                    let [target] = targets.as_slice() else {
+                        bail!("Expected one visible button")
+                    };
+                    let mut pick = agent::window_pick(&target.id);
+                    pick.model = "Local button match".into();
+                    pick
+                } else {
+                    engine
+                        .brain
+                        .choose(c, &f, s, previous.as_deref(), false)
+                        .await?
+                };
                 f.clocks.decision = elapsed(now);
                 now = Instant::now();
                 let mut verdict = guard::judge_with(
@@ -3457,6 +3601,12 @@ impl Run<'_> {
                     c.p.client_yolo,
                 );
                 f.clocks.safety += elapsed(now);
+                if matches!(plan, DesktopPlan::PhoneButton(_)) {
+                    let Verdict::Confirm(reason) = &mut verdict else {
+                        bail!("Phone requests require local review")
+                    };
+                    *reason = format!("Paired phone · {reason}");
+                }
                 if verdict == Verdict::Escalate {
                     ensure!(
                         pick.model != "planner" && pick.model != decision::FALLBACK_MODEL,
@@ -3554,7 +3704,7 @@ impl Run<'_> {
                     );
                 }
                 engine.device.require_control()?;
-                if let Verdict::Confirm(reason) = &verdict {
+                let deadline = if let Verdict::Confirm(reason) = &verdict {
                     let card = Review {
                         nonce: Uuid::new_v4().to_string(),
                         req_id: self.id.clone(),
@@ -3578,39 +3728,38 @@ impl Run<'_> {
                     };
                     self.log("review", &title, reason, Some(&f), Some(&pick), Some(rect))?;
                     let opened = Instant::now();
-                    self.review(card).await?;
+                    let deadline = self.review(card).await?;
                     if let Some(t) = self.tick.as_mut() {
                         *t += opened.elapsed();
                     }
-                }
-                self.ready().await?;
+                    Some(deadline)
+                } else {
+                    None
+                };
                 let started = Instant::now();
-                let dev = engine.device.clone();
-                let window = raw.clone();
-                tokio::task::spawn_blocking(move || dev.focus(&window)).await??;
-                let latest = engine
-                    .observe(matches!(action.target.role.as_str(), "grid" | "ocr"))
+                let latest = self
+                    .before_input(&raw, &action, deadline, |latest| {
+                        ensure!(
+                            (original == latest.identity()
+                                || (verdict == Verdict::Allow
+                                    && matches!(action.gesture, Gesture::Click)
+                                    && action.target.is_button_or_link()
+                                    && !f.source.contains("(partial)")
+                                    && !latest.source.contains("(partial)")
+                                    && !guard::private_frame(latest)
+                                    && content == latest.content_identity()))
+                                && guard::injection_region(latest).is_none(),
+                            "Screen changed. Discarded the action."
+                        );
+                        if matches!(action.target.role.as_str(), "grid" | "ocr") {
+                            ensure!(
+                                f.matches_visual(latest),
+                                "Visual target changed. Repeat the task."
+                            );
+                        }
+                        Ok(())
+                    })
                     .await?;
-                ensure!(
-                    (original == latest.identity()
-                        || (verdict == Verdict::Allow
-                            && matches!(action.gesture, Gesture::Click)
-                            && action.target.is_button_or_link()
-                            && !f.source.contains("(partial)")
-                            && !latest.source.contains("(partial)")
-                            && !guard::private_frame(&latest)
-                            && content == latest.content_identity()))
-                        && guard::injection_region(&latest).is_none(),
-                    "Screen changed. Discarded the action."
-                );
-                if matches!(action.target.role.as_str(), "grid" | "ocr") {
-                    ensure!(
-                        f.matches_visual(&latest),
-                        "Visual target changed. Repeat the task."
-                    );
-                }
-                platform::validate(&latest, &action, &engine.lock, self.ticket)?;
-                self.check_drive_mode()?;
                 f.clocks.safety += elapsed(started);
                 let dev = engine.device.clone();
                 let lock = engine.lock.clone();
@@ -3680,7 +3829,7 @@ impl Run<'_> {
                 };
                 let gone = f.lost_target(&after, &action.target);
                 let mut verified = gone;
-                if last && !gone {
+                if last && !gone && matches!(plan, DesktopPlan::Steps(_)) {
                     let mut view = after.clone();
                     c.k.redactor.sanitize(&mut view, c.p.pixels);
                     ensure!(!view.restricted, "Private screen after action");
@@ -4100,10 +4249,9 @@ mod asset_tests {
         let filename = exported["filename"].as_str().unwrap();
         assert!(filename.starts_with("Hover-Transcript-"));
         assert!(filename.ends_with(".txt"));
-        assert!(exported["message"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("Saved conversation transcript to Downloads/{filename} (2 entries).")));
+        assert!(exported["message"].as_str().unwrap().contains(&format!(
+            "Saved conversation transcript to Downloads/{filename} (2 entries)."
+        )));
         let text = std::fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
         assert!(text.contains("User: Can you save this? Contact [address]"));
         assert!(text.contains("Hover: Done, redacted [private] cleanly."));
@@ -4125,7 +4273,10 @@ mod asset_tests {
             rt_clone.lock.finish(prev);
             rt_clone.dismiss(prev);
         });
-        let (next_ticket, _, _) = rt.acquire_run_slot("req-wait-ok", false).await.unwrap();
+        let (next_ticket, _, _) = rt
+            .acquire_run_slot("req-wait-ok", false, |_, _| Ok(()), || false)
+            .await
+            .unwrap();
         assert_ne!(next_ticket, prev);
         rt.lock.finish(next_ticket);
         rt.dismiss(next_ticket);
@@ -4135,7 +4286,10 @@ mod asset_tests {
         let stale = rt.lock.begin().unwrap();
         *rt.active.lock().unwrap() = Some(stale);
         rt.stop_task();
-        let (reaped_ticket, _, _) = rt.acquire_run_slot("req-reap-ok", false).await.unwrap();
+        let (reaped_ticket, _, _) = rt
+            .acquire_run_slot("req-reap-ok", false, |_, _| Ok(()), || false)
+            .await
+            .unwrap();
         assert_ne!(reaped_ticket, stale);
         rt.lock.finish(reaped_ticket);
         rt.dismiss(reaped_ticket);
@@ -4143,7 +4297,10 @@ mod asset_tests {
         // 3. A genuinely live task that does not finish within TASK_CLOSE_WAIT still errors cleanly.
         let stuck = rt.lock.begin().unwrap();
         *rt.active.lock().unwrap() = Some(stuck);
-        let err = rt.acquire_run_slot("req-still-busy", false).await.unwrap_err();
+        let err = rt
+            .acquire_run_slot("req-still-busy", false, |_, _| Ok(()), || false)
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), "The previous task is still closing");
         rt.lock.finish(stuck);
         rt.dismiss(stuck);

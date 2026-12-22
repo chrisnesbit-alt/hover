@@ -2,12 +2,15 @@
 //! as discovery. No transport can opt itself into another origin's permissions.
 use crate::{
     engine::{Chat, Runtime},
-    guard::Interlock,
-    model::{short, Mode, Origin, WindowInfo},
+    model::{short, Mode, Origin, Rect, Review, WindowInfo},
+    platform::DirectTarget,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::sync::Mutex;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 pub const TOOLS:[(&str,&str,&str);8]=[
@@ -24,7 +27,7 @@ pub const TOOLS:[(&str,&str,&str);8]=[
     ),
     (
         "skydive_act",
-        "Execute a fast direct Mac action when Live Screen is on (click, double_click, right_click, type, key, scroll, open_app, close_app) or toggle Hover's webcam or live screen share (camera_on, camera_off, screen_on, screen_off).",
+        "Execute a fast direct Mac action when Live Screen is on (click, double_click, right_click, type, key, scroll, open_app, close_app) or toggle Hover's webcam or live screen share (camera_on, camera_off, screen_on, screen_off). The result names the control that was hit and lists visible controls with x,y: use those to check the hit and aim the next click. Hover may ask the user to approve on screen, so wait for the result.",
         "",
     )
 ];
@@ -155,7 +158,7 @@ pub fn fish_tool(index: usize) -> Value {
             "type": "string",
             "minLength": 1,
             "maxLength": 120,
-            "description": "Optional short description of the target for the visual click ring and receipt."
+            "description": "The visible name of the control, copied exactly as written on screen (for example 'Send'). Always give it for a click. Hover compares it with the real control."
         });
         required.push("action");
     }
@@ -266,8 +269,16 @@ fn parse_point_on_screen<'a>(args: &'a Value) -> Result<PointCommand<'a>> {
     let raw_x = raw_coord(obj.get("x").context("Invalid tool input")?)?;
     let raw_y = raw_coord(obj.get("y").context("Invalid tool input")?)?;
     let thousand_scale = raw_x > 1.0 || raw_y > 1.0;
-    let x = if thousand_scale { raw_x / 1000.0 } else { raw_x };
-    let y = if thousand_scale { raw_y / 1000.0 } else { raw_y };
+    let x = if thousand_scale {
+        raw_x / 1000.0
+    } else {
+        raw_x
+    };
+    let y = if thousand_scale {
+        raw_y / 1000.0
+    } else {
+        raw_y
+    };
     let raw_w = match obj.get("w") {
         Some(v) if !v.is_null() => Some(raw_coord(v)?),
         _ => None,
@@ -276,9 +287,8 @@ fn parse_point_on_screen<'a>(args: &'a Value) -> Result<PointCommand<'a>> {
         Some(v) if !v.is_null() => Some(raw_coord(v)?),
         _ => None,
     };
-    let size_thousand_scale = thousand_scale
-        || raw_w.is_some_and(|v| v > 1.0)
-        || raw_h.is_some_and(|v| v > 1.0);
+    let size_thousand_scale =
+        thousand_scale || raw_w.is_some_and(|v| v > 1.0) || raw_h.is_some_and(|v| v > 1.0);
     let style_value = obj
         .get("style")
         .filter(|v| !v.is_null())
@@ -299,9 +309,7 @@ fn parse_point_on_screen<'a>(args: &'a Value) -> Result<PointCommand<'a>> {
             .as_str()
             .map(str::trim)
             .filter(|s| {
-                s.chars().count() <= 120
-                    && s.len() <= 480
-                    && !s.chars().any(|c| c.is_control())
+                s.chars().count() <= 120 && s.len() <= 480 && !s.chars().any(|c| c.is_control())
             })
             .context("Invalid tool input")?,
         _ => "",
@@ -525,9 +533,7 @@ fn parse_skydive_act<'a>(args: &'a Value) -> Result<SkydiveAct<'a>> {
             .as_str()
             .map(str::trim)
             .filter(|s| {
-                s.chars().count() <= 120
-                    && s.len() <= 480
-                    && !s.chars().any(|c| c.is_control())
+                s.chars().count() <= 120 && s.len() <= 480 && !s.chars().any(|c| c.is_control())
             })
             .context("Invalid tool input")?,
         _ => "",
@@ -600,14 +606,15 @@ fn parse_skydive_act<'a>(args: &'a Value) -> Result<SkydiveAct<'a>> {
                 Some(v) if !v.is_null() => {
                     let n = match v {
                         Value::Number(num) => num.as_f64().context("Invalid tool input")?,
-                        Value::String(s) => s
-                            .trim()
-                            .parse::<f64>()
-                            .ok()
-                            .context("Invalid tool input")?,
+                        Value::String(s) => {
+                            s.trim().parse::<f64>().ok().context("Invalid tool input")?
+                        }
                         _ => bail!("Invalid tool input"),
                     };
-                    ensure!(n.is_finite() && (1.0..=10.0).contains(&n), "Invalid tool input");
+                    ensure!(
+                        n.is_finite() && (1.0..=10.0).contains(&n),
+                        "Invalid tool input"
+                    );
                     n.round() as i32
                 }
                 _ => DEFAULT_SCROLL_AMOUNT,
@@ -687,12 +694,14 @@ fn parse_skydive_act<'a>(args: &'a Value) -> Result<SkydiveAct<'a>> {
 }
 
 struct InterlockGuard<'a> {
-    lock: &'a Interlock,
+    rt: &'a Runtime,
     ticket: u64,
 }
 impl Drop for InterlockGuard<'_> {
     fn drop(&mut self) {
-        self.lock.finish(self.ticket);
+        // Also takes down an approval card that nobody answered.
+        self.rt.dismiss(self.ticket);
+        self.rt.lock.finish(self.ticket);
     }
 }
 
@@ -713,9 +722,7 @@ fn describe_skydive_act(act: &SkydiveAct<'_>, resolved_app: Option<&str>) -> Str
         } => format!("Scroll {direction} ({amount})"),
         SkydiveAction::OpenApp { app } => format!("Open {app}"),
         SkydiveAction::CloseApp { app } => {
-            let name = resolved_app
-                .or(app.as_deref())
-                .unwrap_or("last opened app");
+            let name = resolved_app.or(app.as_deref()).unwrap_or("last opened app");
             format!("Close {name}")
         }
         SkydiveAction::VisionToggle { source, enabled } => match (*source, *enabled) {
@@ -859,6 +866,261 @@ pub(crate) async fn client_tool_in_call(
     ))
 }
 
+const APPROVAL_SETTLE: Duration = Duration::from_millis(1500);
+const CONTROLS_SETTLE: Duration = Duration::from_millis(120);
+const CONTROLS_WAIT: Duration = Duration::from_millis(400);
+const MAX_CONTROLS: usize = 18;
+
+/// Why this direct action needs the person's approval, or `None` when it can
+/// go ahead. Safety mode reviews anything that changes something. YOLO skips
+/// routine clicks, and still asks before steps that usually cannot be undone.
+/// Both the name the voice model gave and the control really there are read.
+fn direct_review(
+    mode: Mode,
+    act: &SkydiveAct<'_>,
+    target: Option<&DirectTarget>,
+) -> Option<&'static str> {
+    const EFFECT: &str = "This may send, pay for, delete or change something";
+    let seen = target.map_or("", |t| t.label.as_str());
+    let named = crate::guard::irreversible(act.label) || crate::guard::irreversible(seen);
+    let safety = mode != Mode::Yolo;
+    match &act.action {
+        SkydiveAction::Pointer { kind, .. } => {
+            // A right click opens a menu. Its items are checked when clicked.
+            if named && *kind != "right_click" {
+                Some(EFFECT)
+            } else {
+                safety.then_some("Safety mode asks before a direct click")
+            }
+        }
+        SkydiveAction::Key { chord } if matches!(chord.as_str(), "enter" | "space") => {
+            let submits = match target {
+                Some(t) if !t.role.is_empty() => {
+                    if chord == "space" {
+                        !t.editable && named
+                    } else {
+                        named
+                            || crate::guard::irreversible(&t.default_button)
+                            || (t.editable
+                                && !t.role.eq_ignore_ascii_case("AXSearchField")
+                                && crate::guard::return_sends(&t.app, &t.title, &t.label))
+                    }
+                }
+                _ => chord == "enter",
+            };
+            if submits {
+                Some("Return may send a message, run a command or confirm a change")
+            } else {
+                safety.then_some("Safety mode asks before pressing this key")
+            }
+        }
+        SkydiveAction::Key { chord } => (safety
+            && !matches!(
+                chord.as_str(),
+                "escape"
+                    | "tab"
+                    | "up"
+                    | "down"
+                    | "left"
+                    | "right"
+                    | "home"
+                    | "end"
+                    | "pageup"
+                    | "pagedown"
+                    | "cmd+c"
+                    | "cmd+f"
+            ))
+        .then_some("Safety mode asks before pressing this key"),
+        SkydiveAction::Type { .. } => {
+            safety.then_some("Safety mode asks before typing in another app")
+        }
+        SkydiveAction::OpenApp { app } => {
+            (safety && crate::guard::sensitive_app(app)).then_some("Sensitive application")
+        }
+        SkydiveAction::CloseApp { .. } => {
+            safety.then_some("Safety mode asks before closing an app")
+        }
+        SkydiveAction::Scroll { .. } | SkydiveAction::VisionToggle { .. } => None,
+    }
+}
+
+async fn read_direct_target(
+    rt: &Runtime,
+    point: Option<(f64, f64)>,
+) -> Result<Option<DirectTarget>> {
+    let dev = rt.device.clone();
+    tokio::task::spawn_blocking(move || dev.skydive_target(point)).await?
+}
+
+/// Ask on the local card, then make sure the same control is still there.
+async fn approve_direct(
+    rt: &Runtime,
+    ticket: u64,
+    mode: Mode,
+    act: &SkydiveAct<'_>,
+    summary: &str,
+    reason: &str,
+    before: Option<&DirectTarget>,
+) -> Result<()> {
+    let redactor = rt.secrets().redactor;
+    let point = act.coords();
+    let window = before.map(|t| t.window.clone()).unwrap_or_default();
+    let rect = match point {
+        Some((x, y)) => rt
+            .device
+            .active_display_bounds()
+            .map(|b| Rect {
+                x: b.x + x * b.w - 12.,
+                y: b.y + y * b.h - 12.,
+                w: 24.,
+                h: 24.,
+            })
+            .unwrap_or(window.bounds),
+        None => window.bounds,
+    };
+    let (app, seen) = before.map_or(("", ""), |t| (t.app.as_str(), t.label.as_str()));
+    let mut details = vec![describe_kind(&act.action)];
+    if !seen.is_empty() {
+        details.push(format!("Control on screen: {}", short(seen, 160)));
+    }
+    if let Some(button) = before
+        .map(|t| t.default_button.as_str())
+        .filter(|b| !b.is_empty())
+    {
+        details.push(format!("Return presses: {}", short(button, 80)));
+    }
+    if !app.is_empty() {
+        details.push(app.to_owned());
+    }
+    let card = Review {
+        nonce: Uuid::new_v4().to_string(),
+        req_id: Uuid::new_v4().to_string(),
+        label: redactor.display(summary),
+        context: redactor.display(&short(app, 360)),
+        reason: reason.into(),
+        details: redactor.display(&details.join("\n")),
+        probability: 0.,
+        rect,
+        expires: crate::engine::review_expiry(),
+    };
+    let deadline = rt.ask_review(ticket, card).await?;
+
+    // The card had the focus and may have covered the target. Moving away
+    // from it counts as physical input, so allow that here. Escape does not.
+    let escape = rt.lock.last_escape();
+    let until = (Instant::now() + APPROVAL_SETTLE).min(deadline);
+    let mut focused = false;
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ensure!(rt.lock.belongs(ticket), "Stopped or paused");
+        ensure!(rt.lock.last_escape() == escape, "Stopped or paused");
+        if rt.lock.state() == "paused" {
+            rt.lock.resume(ticket);
+        }
+        if !focused && window.id != 0 {
+            let (dev, win) = (rt.device.clone(), window.clone());
+            focused = tokio::task::spawn_blocking(move || dev.focus(&win))
+                .await?
+                .is_ok();
+        }
+        if focused || window.id == 0 {
+            let now = read_direct_target(rt, point).await?;
+            let same = match (before, now.as_ref()) {
+                (Some(a), Some(b)) => a.same(b),
+                (None, None) => true,
+                _ => false,
+            };
+            if same && rt.lock.live(ticket) {
+                break;
+            }
+        }
+        ensure!(
+            Instant::now() < until,
+            "The target moved or the screen changed. I discarded the action."
+        );
+    }
+    ensure!(
+        *rt.mode.lock().unwrap() == mode,
+        "The mode changed. Repeat the task."
+    );
+    Ok(())
+}
+
+fn describe_kind(action: &SkydiveAction<'_>) -> String {
+    match action {
+        SkydiveAction::Pointer { kind, .. } => match *kind {
+            "double_click" => "Double-click".into(),
+            "right_click" => "Right-click".into(),
+            _ => "Click".into(),
+        },
+        SkydiveAction::Type { text } => format!("Type: {text}"),
+        SkydiveAction::Key { chord } => format!("Press {chord}"),
+        SkydiveAction::OpenApp { app } => format!("Open {app}"),
+        SkydiveAction::CloseApp { app } => {
+            format!("Close {}", app.as_deref().unwrap_or("the last opened app"))
+        }
+        _ => "Direct action".into(),
+    }
+}
+
+/// Names and positions of controls in the front window after an action, so
+/// the voice model can aim its next click without waiting for another picture.
+/// Best effort: a slow, private or suspicious window returns nothing.
+async fn visible_controls(rt: &Runtime) -> Option<Value> {
+    if !rt.preferences().screen {
+        return None;
+    }
+    tokio::time::sleep(CONTROLS_SETTLE).await;
+    let frame = tokio::time::timeout(CONTROLS_WAIT, rt.observe(false))
+        .await
+        .ok()?
+        .ok()?;
+    if frame.restricted
+        || crate::guard::private_frame(&frame)
+        || crate::guard::injection_region(&frame).is_some()
+    {
+        return None;
+    }
+    let screen = rt.device.active_display_bounds().ok()?;
+    let redactor = rt.secrets().redactor;
+    let mut targets: Vec<_> = frame
+        .targets
+        .iter()
+        .filter(|t| !t.protected && !t.label.trim().is_empty())
+        .filter_map(|t| {
+            let x = (t.rect.x + t.rect.w / 2. - screen.x) / screen.w;
+            let y = (t.rect.y + t.rect.h / 2. - screen.y) / screen.h;
+            ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((t, x, y))
+        })
+        .collect();
+    // Page content first, then toolbars and tabs.
+    if let Some(page) = frame.document {
+        targets.sort_by_key(|(t, _, _)| !(t.rect.y >= page.y && t.rect.x >= page.x));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let controls: Vec<Value> = targets
+        .into_iter()
+        .filter(|(t, _, _)| seen.insert(t.label.trim().to_lowercase()))
+        .take(MAX_CONTROLS)
+        .map(|(t, x, y)| {
+            json!({
+                "name": redactor.display(&short(t.label.trim(), 48)),
+                "x": (x * 1000.).round() / 1000.,
+                "y": (y * 1000.).round() / 1000.,
+            })
+        })
+        .collect();
+    Some(json!({
+        "app": redactor.display(&short(&frame.window.app, 60)),
+        "window": redactor.display(&short(&frame.window.title, 80)),
+        "controls": controls,
+    }))
+}
+
+fn ms(since: Instant) -> u64 {
+    since.elapsed().as_millis() as u64
+}
+
 async fn execute_skydive_act(
     rt: &Runtime,
     args: &Value,
@@ -939,8 +1201,7 @@ async fn execute_skydive_act(
                 "message": format!("Preview · {summary}. No input sent."),
             }));
         }
-        Mode::Drive => bail!("Switch to YOLO mode or approve in Hover for direct clicks"),
-        Mode::Yolo => {}
+        Mode::Drive | Mode::Yolo => {}
     }
 
     // Validate open_app / close_app targets before claiming the interlock.
@@ -972,15 +1233,52 @@ async fn execute_skydive_act(
         .lock
         .begin()
         .context("Finish or stop your current task first")?;
-    let _guard = InterlockGuard {
-        lock: &rt.lock,
-        ticket,
+    let _guard = InterlockGuard { rt, ticket };
+
+    // Read what is really there, not only what the voice model says is there.
+    let started = Instant::now();
+    let target = if matches!(
+        act.action,
+        SkydiveAction::Pointer { .. } | SkydiveAction::Key { .. } | SkydiveAction::Type { .. }
+    ) {
+        read_direct_target(rt, act.coords()).await?
+    } else {
+        None
     };
+    let seen = target.as_ref().map_or("", |t| t.label.as_str()).to_owned();
+    ensure!(
+        !crate::guard::injected(&seen) && !crate::guard::injected(act.label),
+        "Untrusted instructions detected"
+    );
+    if matches!(act.action, SkydiveAction::Pointer { .. }) {
+        ensure!(
+            !(act.label.is_empty() && seen.is_empty()),
+            "Name the control in label, then try again"
+        );
+    }
+    let check_ms = ms(started);
+    let asked = Instant::now();
+    let mut approved = false;
+    if let Some(reason) = direct_review(mode, &act, target.as_ref()) {
+        let summary = if act.label.is_empty() && !seen.is_empty() {
+            short(&seen, 120)
+        } else {
+            describe_skydive_act(&act, resolved_target_app.as_deref())
+        };
+        approve_direct(rt, ticket, mode, &act, &summary, reason, target.as_ref()).await?;
+        approved = true;
+    }
+    let approval_ms = if approved { ms(asked) } else { 0 };
+    let input = Instant::now();
+    let look = matches!(
+        act.action,
+        SkydiveAction::Pointer { .. } | SkydiveAction::Key { .. } | SkydiveAction::OpenApp { .. }
+    );
 
     let dev = rt.device.clone();
     let lock = rt.lock.clone();
     let label_clean = redactor.display(act.label);
-    match act.action {
+    let mut outcome: Value = match act.action {
         SkydiveAction::Pointer { kind, x, y } => {
             tokio::task::spawn_blocking(move || {
                 ensure!(lock.live(ticket), "Stopped or paused");
@@ -1005,14 +1303,14 @@ async fn execute_skydive_act(
             } else {
                 format!("Sent {kind} on {label_clean}.")
             };
-            Ok(json!({
+            json!({
                 "ok": true,
                 "action": kind,
                 "x": x,
                 "y": y,
                 "label": label_clean,
                 "message": msg,
-            }))
+            })
         }
         SkydiveAction::Type { text } => {
             let owned = text.to_owned();
@@ -1022,12 +1320,12 @@ async fn execute_skydive_act(
                 dev.skydive_type(&owned)
             })
             .await??;
-            Ok(json!({
+            json!({
                 "ok": true,
                 "action": "type",
                 "chars": count,
                 "message": format!("Typed {count} characters."),
-            }))
+            })
         }
         SkydiveAction::Key { chord } => {
             let owned = chord.clone();
@@ -1036,12 +1334,12 @@ async fn execute_skydive_act(
                 dev.skydive_key(&owned)
             })
             .await??;
-            Ok(json!({
+            json!({
                 "ok": true,
                 "action": "key",
                 "key": chord,
                 "message": format!("Pressed {chord}."),
-            }))
+            })
         }
         SkydiveAction::Scroll {
             x,
@@ -1054,13 +1352,13 @@ async fn execute_skydive_act(
                 dev.skydive_scroll(x, y, direction, amount)
             })
             .await??;
-            Ok(json!({
+            json!({
                 "ok": true,
                 "action": "scroll",
                 "direction": direction,
                 "amount": amount,
                 "message": format!("Scrolled {direction}."),
-            }))
+            })
         }
         SkydiveAction::OpenApp { .. } => {
             let app = resolved_target_app.unwrap();
@@ -1075,12 +1373,12 @@ async fn execute_skydive_act(
             } else {
                 rt.remember_opened_app(&app);
             }
-            Ok(json!({
+            json!({
                 "ok": true,
                 "action": "open_app",
                 "app": app,
                 "message": format!("Opened {app}."),
-            }))
+            })
         }
         SkydiveAction::CloseApp { .. } => {
             let app = resolved_target_app.unwrap();
@@ -1100,17 +1398,44 @@ async fn execute_skydive_act(
             } else {
                 format!("{app} is not open.")
             };
-            Ok(json!({
+            json!({
                 "ok": true,
                 "action": "close_app",
                 "app": app,
                 "closed": closed,
                 "verified": true,
                 "message": message,
-            }))
+            })
         }
         SkydiveAction::VisionToggle { .. } => unreachable!("handled before mode checks"),
+    };
+    let input_ms = ms(input);
+    if approved {
+        outcome["approved"] = json!(true);
     }
+    if !seen.is_empty()
+        && matches!(
+            outcome["action"].as_str(),
+            Some("click" | "double_click" | "right_click")
+        )
+    {
+        // Lets the voice model notice when it hit a different control.
+        outcome["control"] = json!(redactor.display(&short(&seen, 120)));
+    }
+    let looked = Instant::now();
+    if look {
+        if let Some(screen) = visible_controls(rt).await {
+            outcome["screen"] = screen;
+        }
+    }
+    outcome["timing_ms"] = json!({
+        "check": check_ms,
+        "approval": approval_ms,
+        "input": input_ms,
+        "look": ms(looked),
+        "total": ms(started),
+    });
+    Ok(outcome)
 }
 
 fn voice_evidence(input: &str, result: Value) -> Value {
@@ -1241,8 +1566,14 @@ mod tests {
         assert_eq!(fish["parameters"]["additionalProperties"], false);
         assert_eq!(fish["parameters"]["required"], json!([]));
         assert_eq!(fish["parameters"]["properties"]["x"]["type"], "number");
-        assert_eq!(fish["parameters"]["properties"]["style"]["enum"], json!(["circle", "arrow", "box"]));
-        assert_eq!(fish["parameters"]["properties"]["persist"]["type"], "boolean");
+        assert_eq!(
+            fish["parameters"]["properties"]["style"]["enum"],
+            json!(["circle", "arrow", "box"])
+        );
+        assert_eq!(
+            fish["parameters"]["properties"]["persist"]["type"],
+            "boolean"
+        );
         assert_eq!(fish["parameters"]["properties"]["clear"]["type"], "boolean");
 
         let gem = gemini_function(index);
@@ -1252,7 +1583,10 @@ mod tests {
         assert_eq!(gem["parameters"]["properties"]["h"]["type"], "NUMBER");
         assert_eq!(gem["parameters"]["properties"]["label"]["type"], "STRING");
         assert_eq!(gem["parameters"]["properties"]["style"]["type"], "STRING");
-        assert_eq!(gem["parameters"]["properties"]["persist"]["type"], "BOOLEAN");
+        assert_eq!(
+            gem["parameters"]["properties"]["persist"]["type"],
+            "BOOLEAN"
+        );
         assert_eq!(gem["parameters"]["properties"]["clear"]["type"], "BOOLEAN");
         for key in ["x", "y", "w", "h", "label", "style", "persist", "clear"] {
             assert!(
@@ -1306,7 +1640,8 @@ mod tests {
         assert!(!ann.persist);
         assert_eq!(ann.ttl_ms, OVERLAY_ANNOTATE_TTL_MS);
 
-        let pinned_args = json!({"x": 0.5, "y": 0.5, "style": "circle", "persist": true, "label": "Keep"});
+        let pinned_args =
+            json!({"x": 0.5, "y": 0.5, "style": "circle", "persist": true, "label": "Keep"});
         let PointCommand::Annotate(pinned) = parse_point_on_screen(&pinned_args).unwrap() else {
             panic!("expected pinned annotation");
         };

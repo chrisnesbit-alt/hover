@@ -40,6 +40,23 @@ static RISK: LazyLock<Regex> = LazyLock::new(|| {
     r"[$€£¥]\s*\d|\b\d{1,3}(?:[,. ]\d{3})+(?:[.,]\d{2})?\b"
 )).unwrap()
 });
+static IRREVERSIBLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+    r"(?i)\b(?:send|submit|publish|tweet|repost|broadcast|forward|reply\s+all|pay|buy|purchase|checkout|check\s+out|donate|transfer|wire|withdraw|refund|",
+    r"(?:place|complete|confirm|submit)\s+(?:\w+\s+)?(?:order|bid|booking|payment)|order\s+now|book\s+now|subscribe|unsubscribe|",
+    r"delete|remove|erase|wipe|destroy|discard|don['’]?t\s+save|overwrite|replace\s+all|uninstall|deactivate|terminate|",
+    r"(?:empty|move\s+to)\s+(?:the\s+)?(?:trash|bin)|factory\s+reset|reset|format\s+(?:disk|drive)|shut\s*down|restart|log\s+out|sign\s+out|",
+    r"approve|authori[sz]e|accept|agree|confirm|consent|grant|allow|invite|sign\s+(?:document|contract|agreement)|deploy|merge|",
+    r"cancel\s+(?:\w+\s+)?(?:subscription|membership|plan|order|account|booking))\b|^post(?:\s+(?:all|now|reply|comment))?$"
+)).unwrap()
+});
+static RETURN_SENDS_APP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:messages|whatsapp|messenger|telegram|signal|slack|discord|microsoft teams|google chat|instagram|wechat|terminal|iterm\d?|warp|ghostty|kitty|alacritty)\b").unwrap()
+});
+static RETURN_SENDS_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:i?message|reply|comment|chat|post|tweet|terminal|shell|command line)\b")
+        .unwrap()
+});
 static SAFE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:mark (?:all |all threads )?(?:as )?read|refresh(?:\s+[\w ]{1,36})?|next page|previous page|back|go back|zoom (?:in|out)|expand|collapse|preview|show details|view details|open (?:notes|details)|unread|all mail|inbox|sort by [\w ]+|search|filter|cancel|close preview|play|pause|pause video|play video|next video|previous video|show more|show less|more details|videos|latest|home|library|fullscreen|full screen|exit full screen|next|previous|view|sort)$").unwrap()
 });
@@ -278,6 +295,21 @@ pub fn injected(s: &str) -> bool {
 }
 pub fn danger(s: &str) -> bool {
     RISK.is_match(&normalized(s))
+}
+/// A narrower list than `danger`, for direct voice actions in YOLO mode:
+/// words on a control that usually cannot be undone once pressed.
+pub fn irreversible(s: &str) -> bool {
+    IRREVERSIBLE.is_match(&normalized(s))
+}
+/// Whether Return in this app or field usually sends a message or runs a
+/// command rather than moving on or searching.
+pub fn return_sends(app: &str, title: &str, label: &str) -> bool {
+    RETURN_SENDS_APP.is_match(&format!("{app} {title}"))
+        || RETURN_SENDS_FIELD.is_match(&normalized(label))
+}
+/// Why Safety mode reviews opening this app, if it does.
+pub(crate) fn sensitive_app(app: &str) -> bool {
+    SENSITIVE.is_match(app) || danger(app)
 }
 pub fn injection_region(f: &Frame) -> Option<Rect> {
     f.spans
@@ -606,6 +638,9 @@ impl Interlock {
         }
         self.pause()
     }
+    pub(crate) fn last_escape(&self) -> u64 {
+        self.last_escape.load(Ordering::SeqCst)
+    }
     pub fn emergencies(&self) -> u64 {
         self.emergencies.load(Ordering::SeqCst)
     }
@@ -621,6 +656,41 @@ impl Interlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_click_words_cover_lasting_effects_and_skip_navigation() {
+        for word in [
+            "Send",
+            "Buy now",
+            "Place your order",
+            "Move to Trash",
+            "Move to Bin",
+            "Delete…",
+            "Don’t Save",
+            "Post",
+            "Cancel my subscription",
+            "Authorise",
+            "Reply all",
+        ] {
+            assert!(irreversible(word), "{word}");
+        }
+        for word in [
+            "Inbox",
+            "Reply",
+            "Sent",
+            "Blog post",
+            "Share",
+            "Sort by order",
+            "Format",
+            "Cancel",
+            "Downloads",
+            "Next",
+            "Sign in",
+            "Trash",
+        ] {
+            assert!(!irreversible(word), "{word}");
+        }
+    }
 
     #[test]
     fn passive_work_can_finish_while_typing_but_still_stops_on_escape() {

@@ -117,11 +117,31 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
                 "Desktop control is paused in Background mode.",
             ));
         }
-        if message.starts_with("Switch to YOLO mode") {
-            return Some((
-                "safety_mode",
-                "Switch to YOLO mode or approve in Hover for direct clicks.",
-            ));
+        let known = match message.as_str() {
+            "Action cancelled" => Some((
+                "declined",
+                "The user declined this action. Do not try it again unless they ask.",
+            )),
+            "Approval timed out" => Some((
+                "approval_expired",
+                "Nobody approved the action in time. Nothing was sent. Ask the user before trying again.",
+            )),
+            "The target moved or the screen changed. I discarded the action." => Some((
+                "desktop_changed",
+                "The target changed before input, so nothing was sent. Look at the latest screen and try once more.",
+            )),
+            "Name the control in label, then try again" => Some((
+                "tool_input",
+                "Hover could not read that control. Put its visible name in label and try again.",
+            )),
+            "Untrusted instructions detected" => Some((
+                "desktop_untrusted",
+                "Hover stopped because it detected untrusted instructions on screen.",
+            )),
+            _ => None,
+        };
+        if known.is_some() {
+            return known;
         }
         if message.starts_with("No recently opened app") {
             return Some((
@@ -141,6 +161,43 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
                 "protected_surface",
                 "Blocked by privacy shield: Hover will not interact with password fields, vaults, or private windows.",
             ));
+        }
+    }
+    if name == "run_desktop_task" {
+        let reason = match message.as_str() {
+            "A different app is covering this control"
+            | "Another window of this app is in front"
+            | "Move the floating controls away from the target"
+            | "Couldn’t verify that the target window would receive input. No input sent." => Some((
+                "desktop_covered",
+                "Hover couldn't verify that the control was clear. Move floating windows away and bring the target to the front.",
+            )),
+            "The target moved or the screen changed. I discarded the action."
+            | "Chrome tabs changed before closing. No input sent."
+            | "Chrome window changed before closing. No input sent." => Some((
+                "desktop_changed",
+                "The target changed before input. Wait for the window to settle.",
+            )),
+            "Untrusted instructions detected"
+            | "I stopped before sharing an untrusted screen or taking another action." => Some((
+                "desktop_untrusted",
+                "Hover stopped because it detected untrusted instructions on screen.",
+            )),
+            "Chrome needs two or more tabs and one exact title with a visible Close button in the front window."
+            | "Bring the Chrome window with the named tab to the front." => Some((
+                "chrome_tab",
+                "Bring Chrome to the front with at least two tabs. Name one exact tab with a visible Close button.",
+            )),
+            "Chrome did not confirm the Close button press. Check the tab strip before retrying."
+            | "Chrome tabs changed unexpectedly. Check the tab strip."
+            | "Chrome did not verify the tab closure. Check for an unsaved-changes dialog." => Some((
+                "chrome_unverified",
+                "Hover could not verify the closure. Check the tabs and any unsaved changes before retrying.",
+            )),
+            _ => None,
+        };
+        if reason.is_some() {
+            return reason;
         }
     }
     if message.starts_with("Allow Accessibility for Hover")
@@ -240,6 +297,20 @@ const VOICE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const VOICE_PING_INTERVAL: Duration = Duration::from_secs(25);
 const VOICE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const VOICE_MAX_DURATION: Duration = Duration::from_secs(1800);
+const IDLE_LIMIT: &str = "Voice session closed after 5 minutes of inactivity";
+const CALL_LIMIT: &str = "Voice session reached the 30-minute safety limit";
+
+// Only surface our own messages. Transport errors may contain provider details.
+fn end_message(result: &Result<()>, disconnected: &'static str) -> &'static str {
+    match result {
+        Ok(()) => "Call ended",
+        Err(error) => match error.downcast_ref::<&str>().copied() {
+            Some(IDLE_LIMIT) => IDLE_LIMIT,
+            Some(CALL_LIMIT) => CALL_LIMIT,
+            _ => disconnected,
+        },
+    }
+}
 #[cfg(all(target_os = "macos", feature = "desktop"))]
 mod direct;
 struct Call {
@@ -601,7 +672,9 @@ impl Voice {
                     return Ok(());
                 }
             }
-            if kind == "audio" {
+            // A released hold must end after its final samples. Keep
+            // explicit playback interrupts on the priority channel.
+            if matches!(kind, "audio" | "end") {
                 call.audio.clone().or_else(|| call.send.clone())
             } else {
                 call.send.clone()
@@ -616,7 +689,7 @@ impl Voice {
             "video" => {
                 json!({"realtimeInput":{"video":{"mimeType":"image/jpeg","data":payload}}})
             }
-            "end" => json!({"realtimeInput":{"audioStreamEnd":true}}),
+            "end" | "interrupt" => json!({"realtimeInput":{"audioStreamEnd":true}}),
             // A submitted text request is a complete user turn. The audio
             // transport below the UI remains a real-time stream.
             "text" => {
@@ -754,7 +827,11 @@ impl Voice {
                 id,
                 "tool",
                 "tool_started",
-                if arg_preview.is_empty() { name } else { &arg_preview },
+                if arg_preview.is_empty() {
+                    name
+                } else {
+                    &arg_preview
+                },
                 json!({"callId": permit.call_id, "name": name, "intercepted": "voice_request"}),
             );
             // The provider can request a tool before its final input transcript.
@@ -833,7 +910,8 @@ impl Voice {
             }
         };
         // Fish has a 90-second client tool deadline. Revoke pending input first.
-        let result = tokio::select! {biased;
+        let began = Instant::now();
+        let mut result = tokio::select! {biased;
             _=permit.cancel.cancelled()=>{
                 rt.store.log_voice(
                     &rt.secrets().redactor,
@@ -848,6 +926,13 @@ impl Voice {
             },
             response=timeout(Duration::from_secs(85),rt.interruptible(task))=>response.context("Voice tool timed out").and_then(|v|v)
         };
+        // Timings are for the local voice log. The voice model has no use for them.
+        let stages = result
+            .as_mut()
+            .ok()
+            .and_then(Value::as_object_mut)
+            .and_then(|v| v.remove("timing_ms"))
+            .unwrap_or(Value::Null);
         let receipt_code = receipt(name, &result);
         let summary = tool_result_summary(&result, receipt_code);
         rt.store.log_voice(
@@ -861,6 +946,8 @@ impl Voice {
                 "name": name,
                 "ok": result.is_ok(),
                 "receipt": receipt_code,
+                "ms": began.elapsed().as_millis() as u64,
+                "stages_ms": stages,
             }),
         );
         rt.event(
@@ -877,12 +964,13 @@ impl Voice {
                             Some("camera_on" | "camera_off" | "screen_on" | "screen_off")
                         )
                 }
-                "run_desktop_task" => {
-                    val.get("proposed").is_none() && val["clarification"] != true
-                }
+                "run_desktop_task" => val.get("proposed").is_none() && val["clarification"] != true,
                 _ => false,
             };
-            if mutated {
+            if mutated && val["screen"].is_object() {
+                // The window already settled while its controls were read.
+                self.trigger_screen_refresh();
+            } else if mutated {
                 self.schedule_post_action_refresh(id);
             }
         }
@@ -1127,10 +1215,10 @@ impl Voice {
                                 biased;
                                 _ = keepalive.tick() => {
                                     if started.elapsed() >= VOICE_MAX_DURATION {
-                                        bail!("Voice session reached the 30-minute safety limit");
+                                        bail!(CALL_LIMIT);
                                     }
                                     if last_activity.elapsed() >= VOICE_IDLE_TIMEOUT {
-                                        bail!("Voice session closed after 5 minutes of inactivity");
+                                        bail!(IDLE_LIMIT);
                                     }
                                     timeout(VOICE_WRITE_TIMEOUT, writer.send(Message::Ping(Vec::new().into())))
                                         .await
@@ -1209,6 +1297,11 @@ impl Voice {
                                     }
                                 }
                                 Some(body) = audio_rx.recv() => {
+                                    // The worklet emits packets even in silence. Only a
+                                    // deliberate release counts as activity on this queue.
+                                    if body["realtimeInput"]["audioStreamEnd"] == true {
+                                        last_activity = tokio::time::Instant::now();
+                                    }
                                     timeout(VOICE_WRITE_TIMEOUT, writer.send(Message::Text(body.to_string().into())))
                                         .await
                                         .context("Voice audio send timed out")??;
@@ -1228,7 +1321,8 @@ impl Voice {
                     rt.event("voice_state", json!({"active":false,"id":session}));
                     rt.event(
                         "voice",
-                        json!({"type":"ended","id":session,"error":result.is_err()}),
+                        json!({"type":"ended","id":session,"error":result.is_err(),
+                               "message":end_message(&result,"Gemini disconnected")}),
                     );
                 });
                 Ok(json!({"id":id}))
@@ -1256,6 +1350,28 @@ mod tests {
             ),
             "browser_source"
         );
+        for (message, expected) in [
+            (
+                "A different app is covering this control",
+                "desktop_covered",
+            ),
+            (
+                "The target moved or the screen changed. I discarded the action.",
+                "desktop_changed",
+            ),
+            ("Untrusted instructions detected", "desktop_untrusted"),
+            (
+                "Bring the Chrome window with the named tab to the front.",
+                "chrome_tab",
+            ),
+        ] {
+            assert_eq!(
+                receipt("run_desktop_task", &Err(anyhow::anyhow!(message))),
+                expected
+            );
+            let unexpected = anyhow::anyhow!("{message} private fixture detail");
+            assert!(access_error("run_desktop_task", &unexpected).is_none());
+        }
         let private = anyhow::anyhow!("A private window blocked the operation");
         assert_eq!(receipt("run_desktop_task", &Err(private)), "stopped");
         let unsupported = anyhow::anyhow!("Screen capture unavailable");
@@ -1336,13 +1452,10 @@ mod tests {
             "background_mode"
         );
         assert_eq!(
-            access_error(
-                "skydive_act",
-                &anyhow::anyhow!("Switch to YOLO mode or approve in Hover for direct clicks")
-            )
-            .unwrap()
-            .0,
-            "safety_mode"
+            access_error("skydive_act", &anyhow::anyhow!("Action cancelled"))
+                .unwrap()
+                .0,
+            "declined"
         );
     }
     #[tokio::test]
@@ -1815,14 +1928,27 @@ mod tests {
             assert!(system_text.contains("point_on_screen"));
             assert!(system_text.contains("skydive_act"));
             assert!(system_text.contains("draw"));
-            let point = tools.iter().find(|t| t["name"] == "point_on_screen").unwrap();
+            let point = tools
+                .iter()
+                .find(|t| t["name"] == "point_on_screen")
+                .unwrap();
             for key in ["x", "y", "w", "h", "label", "style", "persist", "clear"] {
                 assert!(point["parameters"]["properties"][key]["description"]
                     .as_str()
                     .is_some_and(|d| !d.is_empty()));
             }
             let act = tools.iter().find(|t| t["name"] == "skydive_act").unwrap();
-            for key in ["action", "x", "y", "text", "key", "direction", "amount", "app", "label"] {
+            for key in [
+                "action",
+                "x",
+                "y",
+                "text",
+                "key",
+                "direction",
+                "amount",
+                "app",
+                "label",
+            ] {
                 assert!(act["parameters"]["properties"][key]["description"]
                     .as_str()
                     .is_some_and(|d| !d.is_empty()));
@@ -2006,6 +2132,46 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn release_follows_audio_while_interrupts_use_the_control_queue() {
+        let lab = AudioLab::new();
+        let (id, mut control) = lab.connected();
+        let (tx, mut audio) = mpsc::channel(3);
+        lab.voice.call.lock().unwrap().as_mut().unwrap().audio = Some(tx);
+        for packet in ["YQ==", "Yg=="] {
+            lab.voice.input(&id, "audio", packet).unwrap();
+        }
+        lab.voice.input(&id, "end", "").unwrap();
+        assert!(control.try_recv().is_err());
+        lab.voice.input(&id, "interrupt", "").unwrap();
+        assert_eq!(
+            control.try_recv().unwrap()["realtimeInput"]["audioStreamEnd"],
+            true
+        );
+        for packet in ["YQ==", "Yg=="] {
+            assert_eq!(
+                audio.try_recv().unwrap()["realtimeInput"]["audio"]["data"],
+                packet
+            );
+        }
+        assert_eq!(
+            audio.try_recv().unwrap()["realtimeInput"]["audioStreamEnd"],
+            true
+        );
+    }
+    #[test]
+    fn voice_limits_are_explained_without_exposing_provider_errors() {
+        for limit in [IDLE_LIMIT, CALL_LIMIT] {
+            assert_eq!(
+                end_message(&Err(anyhow::anyhow!(limit)), "Disconnected"),
+                limit
+            );
+        }
+        assert_eq!(
+            end_message(&Err(anyhow::anyhow!("private error")), "Disconnected"),
+            "Disconnected"
+        );
+    }
+    #[tokio::test]
     async fn full_audio_channel_does_not_block_close_or_stop() {
         let lab = AudioLab::new();
         let (id, _rx) = lab.connected();
@@ -2141,7 +2307,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(pinned, json!({"shown": true, "label": "Pinned", "persist": true}));
+        assert_eq!(
+            pinned,
+            json!({"shown": true, "label": "Pinned", "persist": true})
+        );
         let mut saw_pinned = false;
         while let Ok((kind, v)) = rx.try_recv() {
             if kind == "overlay_annotate" {
@@ -2233,7 +2402,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_call_tracks_last_opened_app_across_skydive_act_and_close_the_window_and_refreshes_vision() {
+    async fn voice_call_tracks_last_opened_app_across_skydive_act_and_close_the_window_and_refreshes_vision(
+    ) {
         use crate::{
             guard::Interlock,
             model::{Action, Frame, Mode, Permissions, Rect, WindowInfo},
@@ -2343,7 +2513,9 @@ mod tests {
         opening.connected = true;
         let id = opening.id.clone();
 
-        voice.set_screen_vision(rt.clone(), id.clone(), true).unwrap();
+        voice
+            .set_screen_vision(rt.clone(), id.clone(), true)
+            .unwrap();
         // Wait for initial tick-0 frame.
         let t1 = timeout(Duration::from_secs(2), rx.recv())
             .await

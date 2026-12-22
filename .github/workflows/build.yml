@@ -82,6 +82,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           npx playwright install chromium webkit
+          cargo test --locked --manifest-path src-rust/Cargo.toml --test loop phone::mobile_browsers -- --ignored
           npm run audit:ui -- artifacts/visual --contrast
       - name: Check microphone consent without access to a device
         if: runner.os == 'macOS'

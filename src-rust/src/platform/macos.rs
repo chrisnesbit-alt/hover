@@ -13,6 +13,13 @@ extern "C" {
     fn rd_release_capture();
     fn rd_launch_info(expected_browser: u32) -> *mut c_char;
     fn rd_browser_page(read_links: bool, display: u32) -> *mut c_char;
+    fn rd_chrome_close_target(
+        pid: i32,
+        wid: u32,
+        name: *const c_char,
+        button: *mut *mut std::ffi::c_void,
+    ) -> *mut c_char;
+    fn rd_finish_chrome_close(button: *mut std::ffi::c_void, pid: i32, press: bool) -> bool;
     fn rd_browser_tab_strip(pid: i32, wid: u32) -> *mut c_char;
     fn rd_restore_browser_source(pid: i32, wid: u32, document: *const c_char) -> bool;
     fn rd_open_browser_tab(pid: i32, wid: u32, url: *const c_char) -> bool;
@@ -57,6 +64,7 @@ extern "C" {
     fn rd_key_flags(code: i32, mask: u64) -> bool;
     fn rd_skydive_point_guard(x: f64, y: f64) -> i32;
     fn rd_skydive_focus_guard() -> i32;
+    fn rd_skydive_target(pointed: bool, x: f64, y: f64) -> *mut c_char;
     fn rd_open_url(url: *const c_char, app: *const c_char, background: bool) -> bool;
     fn rd_open_app(app: *const c_char) -> bool;
     fn rd_hide_app(app: *const c_char) -> bool;
@@ -225,6 +233,21 @@ pub(crate) fn region() -> String {
 fn top() -> Result<WindowInfo> {
     decode(unsafe { rd_top() }).context("Focus a desktop window first")
 }
+fn check_hit(win: &WindowInfo, x: f64, y: f64) -> Result<()> {
+    match unsafe { rd_hit(win.pid as i32, win.id as u32, x, y) } {
+        0 => Ok(()),
+        1 => bail!("Input monitor unavailable"),
+        2 => bail!("Another app took focus"),
+        3 => bail!("Move the floating controls away from the target"),
+        4 => bail!("Another window of this app is in front"),
+        5 => bail!("A different app is covering this control"),
+        7 => {
+            bail!("Couldn’t verify that the target window would receive input. No input sent.")
+        }
+        _ => bail!("No visible window at the target"),
+    }
+}
+
 #[derive(Default)]
 pub struct Native;
 impl Native {
@@ -629,7 +652,10 @@ fn live_screen_shield_blocks_vaults_and_incognito_windows() {
         title: "New Incognito Tab".into(),
         ..Default::default()
     };
-    assert_eq!(live_window_shield_reason(&[normal.clone()]), None);
+    assert_eq!(
+        live_window_shield_reason(std::slice::from_ref(&normal)),
+        None
+    );
     assert_eq!(
         live_window_shield_reason(&[normal.clone(), vault.clone()]),
         Some("Password manager visible")
@@ -657,7 +683,10 @@ fn skydive_chord_allowlist_accepts_safe_shortcuts_and_refuses_system_chords() {
     assert_eq!(parse_skydive_chord("Return").unwrap(), (36, 0));
     assert_eq!(parse_skydive_chord("esc").unwrap(), (53, 0));
     assert_eq!(parse_skydive_chord("tab").unwrap(), (48, 0));
-    assert_eq!(parse_skydive_chord("shift+tab").unwrap(), (48, SKYDIVE_MOD_SHIFT));
+    assert_eq!(
+        parse_skydive_chord("shift+tab").unwrap(),
+        (48, SKYDIVE_MOD_SHIFT)
+    );
     assert_eq!(parse_skydive_chord("space").unwrap(), (49, 0));
     assert_eq!(parse_skydive_chord("backspace").unwrap(), (51, 0));
     assert_eq!(parse_skydive_chord("up").unwrap(), (126, 0));
@@ -665,7 +694,10 @@ fn skydive_chord_allowlist_accepts_safe_shortcuts_and_refuses_system_chords() {
     assert_eq!(parse_skydive_chord("left").unwrap(), (123, 0));
     assert_eq!(parse_skydive_chord("right").unwrap(), (124, 0));
     assert_eq!(parse_skydive_chord("cmd+c").unwrap(), (8, SKYDIVE_MOD_CMD));
-    assert_eq!(parse_skydive_chord("Command + V").unwrap(), (9, SKYDIVE_MOD_CMD));
+    assert_eq!(
+        parse_skydive_chord("Command + V").unwrap(),
+        (9, SKYDIVE_MOD_CMD)
+    );
     assert_eq!(parse_skydive_chord("cmd+w").unwrap(), (13, SKYDIVE_MOD_CMD));
     assert_eq!(parse_skydive_chord("cmd+t").unwrap(), (17, SKYDIVE_MOD_CMD));
     assert_eq!(parse_skydive_chord("cmd+l").unwrap(), (37, SKYDIVE_MOD_CMD));
@@ -836,8 +868,8 @@ impl DesktopDriver for Native {
         self.read_window(pixels, None)
     }
     fn capture_live_screen(&self, max_edge: u32, max_bytes: usize) -> Result<LiveScreenFrame> {
-        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
-            .context("No active display available")?;
+        let ctx: LiveDisplayContext =
+            decode(unsafe { rd_live_display_context() }).context("No active display available")?;
         if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
             self.release_capture();
             return Ok(LiveScreenFrame {
@@ -893,10 +925,26 @@ impl DesktopDriver for Native {
         })
     }
     fn active_display_bounds(&self) -> Result<Rect> {
-        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
-            .context("No active display available")?;
+        let ctx: LiveDisplayContext =
+            decode(unsafe { rd_live_display_context() }).context("No active display available")?;
         ensure!(ctx.bounds.valid(), "Active display bounds are invalid");
         Ok(ctx.bounds)
+    }
+    fn skydive_target(&self, point: Option<(f64, f64)>) -> Result<Option<DirectTarget>> {
+        let (gx, gy) = match point {
+            Some((x, y)) => map_normalized_point(self.active_display_bounds()?, x, y)?,
+            None => (0.0, 0.0),
+        };
+        let mut target: DirectTarget =
+            decode(unsafe { rd_skydive_target(point.is_some(), gx, gy) }).unwrap_or_default();
+        target.window = top().unwrap_or_default();
+        if target.app.is_empty() {
+            target.app.clone_from(&target.window.app);
+        }
+        if target.title.is_empty() {
+            target.title.clone_from(&target.window.title);
+        }
+        Ok(Some(target))
     }
     fn skydive_pointer(&self, x: f64, y: f64, kind: &str) -> Result<()> {
         let mode = match kind.trim().to_ascii_lowercase().as_str() {
@@ -909,8 +957,8 @@ impl DesktopDriver for Native {
             self.permissions().accessibility,
             "Allow Accessibility in Desktop setup before sending clicks."
         );
-        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
-            .context("No active display available")?;
+        let ctx: LiveDisplayContext =
+            decode(unsafe { rd_live_display_context() }).context("No active display available")?;
         if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
             bail!("Blocked: {reason}");
         }
@@ -954,8 +1002,8 @@ impl DesktopDriver for Native {
             "Allow Accessibility in Desktop setup before typing."
         );
         interpret_skydive_guard(unsafe { rd_skydive_focus_guard() }, false)?;
-        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
-            .context("No active display available")?;
+        let ctx: LiveDisplayContext =
+            decode(unsafe { rd_live_display_context() }).context("No active display available")?;
         if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
             bail!("Blocked: {reason}");
         }
@@ -1016,8 +1064,8 @@ impl DesktopDriver for Native {
             "Allow Accessibility in Desktop setup before sending shortcuts."
         );
         interpret_skydive_guard(unsafe { rd_skydive_focus_guard() }, false)?;
-        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
-            .context("No active display available")?;
+        let ctx: LiveDisplayContext =
+            decode(unsafe { rd_live_display_context() }).context("No active display available")?;
         if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
             bail!("Blocked: {reason}");
         }
@@ -1041,8 +1089,8 @@ impl DesktopDriver for Native {
             self.permissions().accessibility,
             "Allow Accessibility in Desktop setup before scrolling."
         );
-        let ctx: LiveDisplayContext = decode(unsafe { rd_live_display_context() })
-            .context("No active display available")?;
+        let ctx: LiveDisplayContext =
+            decode(unsafe { rd_live_display_context() }).context("No active display available")?;
         if let Some(reason) = live_screen_shield_reason(&ctx.windows) {
             bail!("Blocked: {reason}");
         }
@@ -1063,20 +1111,14 @@ impl DesktopDriver for Native {
         };
         interpret_skydive_guard(unsafe { rd_skydive_point_guard(gx, gy) }, true)?;
         if move_first {
-            ensure!(
-                unsafe { rd_mouse(6, gx, gy, 0) },
-                "Pointer event failed"
-            );
+            ensure!(unsafe { rd_mouse(6, gx, gy, 0) }, "Pointer event failed");
             thread::sleep(Duration::from_millis(6));
         }
         for step in 0..steps {
             if step > 0 {
                 thread::sleep(Duration::from_millis(10));
             }
-            ensure!(
-                unsafe { rd_scroll(gx, gy, dy, dx) },
-                "Scroll event failed"
-            );
+            ensure!(unsafe { rd_scroll(gx, gy, dy, dx) }, "Scroll event failed");
         }
         Ok(())
     }
@@ -1196,6 +1238,54 @@ impl DesktopDriver for Native {
             "Private window excluded"
         );
         Ok(page)
+    }
+    fn chrome_close_target(&self, window: &WindowInfo, title: &str) -> Result<ChromeClose> {
+        let name = CString::new(title)?;
+        let raw = unsafe {
+            rd_chrome_close_target(
+                window.pid as i32,
+                window.id as u32,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        decode(raw).context(
+            "Chrome needs two or more tabs and one exact title with a visible Close button in the front window.",
+        )
+    }
+    fn press_chrome_close(
+        &self,
+        window: &WindowInfo,
+        title: &str,
+        expected: &ChromeClose,
+        lock: &Interlock,
+        ticket: u64,
+    ) -> Result<()> {
+        let name = CString::new(title)?;
+        let pid = window.pid as i32;
+        let mut button = std::ptr::null_mut();
+        let latest: Option<ChromeClose> = decode(unsafe {
+            rd_chrome_close_target(pid, window.id as u32, name.as_ptr(), &mut button)
+        });
+        let (x, y) = expected.rect.center();
+        let checks = (|| -> Result<()> {
+            ensure!(
+                latest.as_ref() == Some(expected) && !button.is_null(),
+                "Chrome tabs changed before closing. No input sent."
+            );
+            check_hit(window, x, y)?;
+            ensure!(lock.live(ticket), "Stopped before closing the tab");
+            Ok(())
+        })();
+        // Consume exactly the AX button found by the final lookup, even on
+        // cancellation. Never fall back to Command-W or a coordinate click.
+        let sent = unsafe { rd_finish_chrome_close(button, pid, checks.is_ok()) };
+        checks?;
+        ensure!(
+            sent,
+            "Chrome did not confirm the Close button press. Check the tab strip before retrying."
+        );
+        Ok(())
     }
     fn browser_tab_ids(&self, window: &WindowInfo) -> Result<Vec<u64>> {
         decode(unsafe { rd_browser_tab_strip(window.pid as i32, window.id as u32) })
@@ -1501,18 +1591,7 @@ impl DesktopDriver for Native {
         }
         let (x, y) = action.target.rect.center();
 
-        match unsafe { rd_hit(win.pid as i32, win.id as u32, x, y) } {
-            0 => {}
-            1 => bail!("Input monitor unavailable"),
-            2 => bail!("Another app took focus"),
-            3 => bail!("Move the floating controls away from the target"),
-            4 => bail!("Another window of this app is in front"),
-            5 => bail!("A different app is covering this control"),
-            7 => {
-                bail!("Couldn’t verify that the target window would receive input. No input sent.")
-            }
-            _ => bail!("No visible window at the target"),
-        }
+        check_hit(win, x, y)?;
         let mouse = |kind, x, y, n| -> Result<()> {
             if kind != 1 {
                 check()?;

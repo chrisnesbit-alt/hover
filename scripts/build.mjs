@@ -1,4 +1,4 @@
-import { notices } from './notices.mjs'
+import { notices, fontNotices } from './notices.mjs'
 import { illustrations } from './illustrations.mjs'
 import { build, transform } from 'esbuild'
 import { mkdir, copyFile, readFile, writeFile, readdir, unlink } from 'node:fs/promises'
@@ -73,12 +73,31 @@ for (const face of ['normal', 'italic'])
     'node_modules/@fontsource-variable/newsreader/files/newsreader-latin-standard-' + face + '.woff2',
     join(dist, 'display-' + face + '.woff2'),
   )
-const cssOut = await transform(await readFile('public/app.css', 'utf8'), {
-  loader: 'css',
+const theme = await readFile('public/theme.css', 'utf8')
+async function stylesheet(source, destination) {
+  const styles = await readFile(source, 'utf8')
+  const css = await transform(theme + styles, {
+    loader: 'css',
+    minify: true,
+    target: ['safari17', 'chrome120'],
+  })
+  await writeFile(destination, css.code)
+}
+await stylesheet('public/app.css', join(dist, 'app.css'))
+
+// The companion has a separate entry point and never loads the desktop IPC client.
+const phone = resolve(dist, '..', 'phone-dist')
+await mkdir(phone, { recursive: true })
+await copyFile('public/phone/index.html', join(phone, 'index.html'))
+await stylesheet('public/phone/style.css', join(phone, 'style.css'))
+await writeFile(join(phone, 'fonts.txt'), await fontNotices())
+await build({
+  entryPoints: ['public/phone/app.js'],
+  outfile: join(phone, 'app.js'),
+  bundle: true,
   minify: true,
   target: ['safari17', 'chrome120'],
 })
-await writeFile(join(dist, 'app.css'), cssOut.code)
 for (const name of ['input-worklet.js', 'studio-input.js']) {
   const jsOut = await transform(await readFile('public/' + name, 'utf8'), {
     loader: 'js',

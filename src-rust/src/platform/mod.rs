@@ -7,9 +7,9 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{physical_input_counts, region};
-#[cfg(target_os = "macos")]
 pub use macos::Native;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{physical_input_counts, region};
 #[cfg(windows)]
 pub(crate) use windows::region;
 #[cfg(windows)]
@@ -380,10 +380,7 @@ pub(crate) fn covers(
 pub(crate) fn map_normalized_point(bounds: Rect, nx: f64, ny: f64) -> Result<(f64, f64)> {
     ensure!(bounds.valid(), "Active display bounds are invalid");
     ensure!(
-        nx.is_finite()
-            && ny.is_finite()
-            && (0.0..=1.0).contains(&nx)
-            && (0.0..=1.0).contains(&ny),
+        nx.is_finite() && ny.is_finite() && (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny),
         "Coordinates must be normalized between 0.0 and 1.0"
     );
     let max_x = (bounds.x + bounds.w - 1.0).max(bounds.x);
@@ -391,6 +388,42 @@ pub(crate) fn map_normalized_point(bounds: Rect, nx: f64, ny: f64) -> Result<(f6
     let gx = (bounds.x + nx * bounds.w).clamp(bounds.x, max_x);
     let gy = (bounds.y + ny * bounds.h).clamp(bounds.y, max_y);
     Ok((gx, gy))
+}
+
+/// Only local tab identities and button geometry leave the native lookup.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub struct ChromeClose {
+    pub tab: u64,
+    pub ids: Vec<u64>,
+    pub rect: Rect,
+}
+
+/// The control a direct voice action would reach, read from Accessibility
+/// just before input. The text of an editable field is never included.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DirectTarget {
+    pub app: String,
+    pub title: String,
+    pub role: String,
+    pub label: String,
+    /// The button Return presses in this window, if it has one.
+    pub default_button: String,
+    pub editable: bool,
+    pub window: WindowInfo,
+}
+impl DirectTarget {
+    /// Whether an approval given for `self` still covers `now`. Window titles
+    /// may change on their own, so they are not compared.
+    pub fn same(&self, now: &Self) -> bool {
+        self.app == now.app
+            && self.role == now.role
+            && self.label == now.label
+            && self.default_button == now.default_button
+            && self.editable == now.editable
+            && self.window.id == now.window.id
+            && self.window.pid == now.window.pid
+    }
 }
 
 pub trait DesktopDriver: Send + Sync + 'static {
@@ -419,6 +452,11 @@ pub trait DesktopDriver: Send + Sync + 'static {
     }
     fn active_display_bounds(&self) -> Result<Rect> {
         anyhow::bail!("Active display bounds are unavailable on this platform")
+    }
+    /// Name the control at a normalized display point, or the focused control
+    /// when no point is given. `None` means this platform cannot tell.
+    fn skydive_target(&self, _point: Option<(f64, f64)>) -> Result<Option<DirectTarget>> {
+        Ok(None)
     }
     fn skydive_pointer(&self, _x: f64, _y: f64, _kind: &str) -> Result<()> {
         anyhow::bail!("Direct pointer control is unavailable on this platform")
@@ -473,6 +511,19 @@ pub trait DesktopDriver: Send + Sync + 'static {
     }
     fn browser_page_on(&self, _display: u32) -> Result<Option<BrowserPage>> {
         Ok(None)
+    }
+    fn chrome_close_target(&self, _window: &WindowInfo, _title: &str) -> Result<ChromeClose> {
+        anyhow::bail!("Named Chrome tab controls require macOS")
+    }
+    fn press_chrome_close(
+        &self,
+        _window: &WindowInfo,
+        _title: &str,
+        _expected: &ChromeClose,
+        _lock: &Interlock,
+        _ticket: u64,
+    ) -> Result<()> {
+        anyhow::bail!("Named Chrome tab controls require macOS")
     }
     fn browser_tab_ids(&self, window: &WindowInfo) -> Result<Vec<u64>> {
         let page = self
@@ -701,11 +752,59 @@ pub fn grid(f: &mut Frame) {
     f.source.push_str(" + grid");
 }
 
+// Only resolve known app names. Passing arbitrary stems to ShellExecute
+// would also make command-line utilities available as desktop apps.
+#[cfg(any(windows, test))]
+fn windows_executable(app: &str) -> Result<String> {
+    let lower = app.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let name = match stem {
+        "google chrome" | "chrome" => "chrome",
+        "microsoft edge" | "edge" | "msedge" => "msedge",
+        "brave browser" | "brave" => "brave",
+        "mozilla firefox" | "firefox" => "firefox",
+        "calculator" | "calc" => "calc",
+        "file explorer" | "explorer" => "explorer",
+        "vs code" | "visual studio code" | "code" => "code",
+        "word" | "microsoft word" | "winword" => "winword",
+        "microsoft excel" | "excel" => "excel",
+        "microsoft powerpoint" | "powerpoint" | "powerpnt" => "powerpnt",
+        "microsoft outlook" | "outlook" => "outlook",
+        "paint" | "mspaint" => "mspaint",
+        "zoom.us" | "zoom" => "zoom",
+        "safari" => anyhow::bail!("Safari is unavailable on Windows. Choose an installed browser."),
+        "arc" | "chromium" | "opera" | "vivaldi" | "zen" | "notepad" | "spotify" | "slack"
+        | "discord" | "cursor" | "notion" | "obsidian" | "figma" | "linear" | "claude"
+        | "chatgpt" | "whatsapp" | "telegram" | "vlc" | "capcut" | "teams" | "onenote"
+        | "antigravity" => stem,
+        _ => anyhow::bail!(
+            "Open this app manually. Hover only launches recognized Windows applications."
+        ),
+    };
+    Ok(format!("{name}.exe"))
+}
+
 #[cfg(test)]
 mod window_rules {
     use super::*;
     fn r(x: f64, y: f64, w: f64, h: f64) -> Rect {
         Rect { x, y, w, h }
+    }
+    #[test]
+    fn windows_launches_only_recognized_applications() {
+        for blocked in [
+            "logoff",
+            "shutdown.exe",
+            "rundll32",
+            "cmd",
+            "unknown",
+            "calc.exe.exe",
+        ] {
+            assert!(windows_executable(blocked).is_err());
+        }
+        assert_eq!(windows_executable("Google Chrome").unwrap(), "chrome.exe");
+        assert_eq!(windows_executable("Calculator").unwrap(), "calc.exe");
+        assert_eq!(windows_executable("Notepad.EXE").unwrap(), "notepad.exe");
     }
     #[test]
     fn a_maximized_window_with_an_invisible_frame_is_still_captured() {

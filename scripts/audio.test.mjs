@@ -80,6 +80,22 @@ test('A complete Firecrawl summary can play beyond the live stream buffer limit'
   assert(call.workflowReceipt)
   nodes[0].onended()
   assert.equal(call.workflowReceipt, null)
+
+  ctx.currentTime = 8
+  const speech = Buffer.from(new Int16Array(960 * 20).fill(1000).buffer).toString('base64')
+  call.receive({ type: 'audio', data: speech })
+  assert(call.player.buffered.length > 0)
+  call.receive({ type: 'task_receipt', id: 'active', data })
+  for (let i = 1; i <= 20; i++) {
+    assert.equal(nodes[i].buffer.duration, 0.04)
+    ctx.currentTime += 0.04
+    nodes[i].onended()
+  }
+  assert(call.workflowReceipt)
+  assert.equal(nodes[21].buffer.duration, 7)
+  assert.equal(call.player.samples, 0)
+  nodes[21].onended()
+  assert.equal(call.workflowReceipt, null)
 })
 
 test('Transcript text, failed calls and previews cannot impersonate a confirmed write', () => {
@@ -243,7 +259,17 @@ test('Microphone echo protection defaults on and only an explicit direct feed di
     assert.deepEqual(requested.deviceId, { exact: 'scarlett' })
   }
 })
-test('Mute stays local during microphone calibration', async () => {
+test('Mute during calibration cancels setup before a pending microphone can publish', async () => {
+  const media = trackFixture()
+  const voice = new Conversation(async () => {}, () => {})
+  voice.media = media
+  voice.open = true
+  await voice.toggleMute()
+  assert.equal(media.track.stops, 1)
+  assert(!voice.open && !voice.ready)
+})
+
+test('Mute controls Fish publication once connected', async () => {
   const voice = new Conversation(
     () => {},
     () => {},
@@ -255,8 +281,6 @@ test('Mute stays local during microphone calibration', async () => {
       requests++
     },
   }
-  await voice.toggleMute()
-  assert.equal(requests, 0)
   voice.ready = true
   await voice.toggleMute()
   assert.equal(voice.muted, true)
@@ -749,4 +773,176 @@ test('Store refusals end the live lookup before any challenge, polling or page i
   assert.equal(inspect('', 'Verify you are human').storeDenied, true)
   assert.equal(inspect('', '', 'You do not have permission to access this page.').storeDenied, true)
   assert.equal(inspect('Best Buy', 'Loading products'), null)
+})
+
+function mutedSession() {
+  const requests = []
+  const voice = new Conversation(async (op, data) => requests.push({ op, data }), () => {})
+  voice.id = 'call'
+  voice.open = voice.ready = voice.muted = true
+  const media = trackFixture()
+  voice.media = { ...media, getAudioTracks: media.getTracks }
+  media.track.enabled = false
+  return { voice, track: media.track, requests }
+}
+
+test('Start muted silences the device before the provider opens', async () => {
+  const media = trackFixture()
+  media.track.enabled = true
+  media.track.addEventListener = () => {}
+  let began = false
+  const voice = new Conversation(async (op) => {
+    if (op === 'voice_open') {
+      began = media.track.enabled === false
+    }
+    throw Error('Fixture stopped')
+  }, () => {}, async () => ({ ...media, getAudioTracks: media.getTracks }))
+  await assert.rejects(voice.start({ voice: 'gemini', start_muted: true }))
+  assert(began)
+  assert.equal(media.track.stops, 1)
+})
+
+test('Hold is bounded to one muted call and the track is silenced before release returns', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { voice, track } = mutedSession()
+  assert(voice.beginTalk())
+  assert(!voice.beginTalk())
+  assert(track.enabled && !voice.muted)
+  voice.releaseTalk()
+  assert(!track.enabled && voice.muted)
+  voice.releaseTalk()
+  assert(voice.beginTalk())
+  t.mock.timers.tick(30000)
+  assert(!track.enabled && voice.muted)
+  assert(voice.beginTalk())
+  voice.receive({ type: 'mode', mode: 'reconnecting' })
+  assert(!track.enabled && voice.muted)
+  await voice.toggleMute()
+  assert(!voice.beginTalk())
+  assert(track.enabled)
+  await voice.end()
+  assert(!voice.beginTalk())
+})
+
+test('Releasing during a delayed Fish unmute cannot reopen audio', async () => {
+  const { voice, track } = mutedSession()
+  const pending = deferred()
+  voice.fish = { setMicMuted: () => pending.promise, end: async () => {} }
+  assert(voice.beginTalk())
+  voice.releaseTalk()
+  assert.equal(track.stops, 1)
+  pending.resolve()
+  await Promise.resolve()
+  assert(!track.enabled && !voice.open)
+})
+
+test('Hold ends a Gemini turn, but leaves Realtime replies intact and only sends silence', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  for (const service of ['gemini', 'fish_realtime']) {
+    const { voice, requests } = mutedSession()
+    voice.service = service
+    voice.stream = new LiveInput(() => {})
+    assert(voice.beginTalk())
+    voice.sentDuringHold = true
+    voice.releaseTalk()
+    t.mock.timers.tick(1100)
+    if (service === 'gemini') {
+      assert.deepEqual(requests, [{ op: 'voice_input', data: { id: 'call', kind: 'end', value: '' } }])
+    } else {
+      assert.equal(requests.length, 50)
+      for (const { data } of requests) {
+        assert.equal(data.kind, 'audio')
+        assert.deepEqual(Buffer.from(data.value, 'base64'), Buffer.alloc(640))
+      }
+    }
+    await voice.end()
+  }
+})
+
+test('A delayed or repeated stop never opens a muted input', async () => {
+  for (const service of ['gemini', 'gemini4', 'duplex', 'fish', 'fish_realtime']) {
+    const { voice, track } = mutedSession()
+    voice.service = service
+    const stop = () => voice.receive({ type: 'requested_stop' })
+    stop()
+    assert(voice.muted && !track.enabled)
+    assert(voice.beginTalk())
+    voice.releaseTalk()
+    stop()
+    assert(voice.muted && !track.enabled)
+    await voice.toggleMute()
+    stop()
+    stop()
+    assert(voice.muted && !track.enabled)
+    await voice.end()
+  }
+})
+
+test('A missing microphone starts muted on the default and a hold interrupts half-duplex playback', async (t) => {
+  const restore = [globalThis.AudioContext, globalThis.AudioWorkletNode]
+  t.after(() => {
+    ;[globalThis.AudioContext, globalThis.AudioWorkletNode] = restore
+  })
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  globalThis.AudioContext = class {
+    audioWorklet = { addModule: async () => {} }
+    async resume() {}
+    async close() {}
+    createAnalyser() { return { disconnect() {} } }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+  }
+  globalThis.AudioWorkletNode = class {
+    port = {}
+    disconnect() {}
+  }
+  for (const service of ['gemini', 'gemini4']) {
+    const media = trackFixture()
+    media.track.addEventListener = () => {}
+    media.track.enabled = true
+    const inputs = [], states = []
+    const voice = new Conversation(async (op, data) => {
+      if (op === 'voice_open') {
+        assert(!media.track.enabled)
+        return { id: data.id }
+      }
+      if (op === 'voice_input') inputs.push(data.kind)
+    }, (status) => states.push(status), async ({ audio }) => {
+      if (audio.deviceId) throw Object.assign(Error(), { name: 'NotFoundError' })
+      return { ...media, getAudioTracks: media.getTracks }
+    })
+    await voice.start({ voice: service, mic: 'unplugged' })
+    assert(voice.ready && voice.muted && !media.track.enabled)
+    assert.match(states.at(-1), /Muted.*default mic/)
+    let playing = true
+    voice.player = {
+      active: () => playing,
+      stop: () => { playing = false },
+      push: () => { playing = true },
+    }
+    now += WARM_MS
+    const frame = () => voice.node.port.onmessage({ data: new Int16Array([10]) })
+    frame()
+    assert.deepEqual(inputs, [])
+    assert(voice.beginTalk())
+    assert(!playing)
+    voice.receive({ type: 'audio', data: 'late' })
+    voice.receive({ type: 'workflow_receipt', data: 'late' })
+    frame()
+    voice.releaseTalk()
+    frame()
+    assert.deepEqual(inputs, ['interrupt', 'audio', 'end'])
+    assert(voice.muted && !media.track.enabled)
+    await voice.end()
+  }
+})
+
+test('A processing constraint failure never switches to another mic', async () => {
+  let attempts = 0
+  const voice = new Conversation(async () => {}, () => {}, async () => {
+    attempts++
+    throw Object.assign(Error(), { name: 'OverconstrainedError', constraint: 'echoCancellation' })
+  })
+  await assert.rejects(voice.start({ voice: 'gemini', mic: 'studio', direct_mic: true }))
+  assert.equal(attempts, 1)
 })

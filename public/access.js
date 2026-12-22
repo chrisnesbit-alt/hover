@@ -68,3 +68,35 @@ export function firstMissingPermission(state, issue = '') {
   if (!p.camera) return 'camera'
   return ''
 }
+
+// Match only known stop reasons. Never render an instruction, URL or
+// action supplied by a page or provider as part of Hover's own help.
+export function desktopHint(message) {
+  switch (message) {
+    case 'A different app is covering this control':
+    case 'Another window of this app is in front':
+    case 'Move the floating controls away from the target':
+    case 'Couldn’t verify that the target window would receive input. No input sent.':
+      return 'Bring the target window forward. Move any overlapping panels, including Hover, away from the control.'
+    case 'The target moved or the screen changed. I discarded the action.':
+    case 'Target window changed. Start a new task.':
+    case 'Screen changed. Discarded the action.':
+    case 'Front window changed during capture':
+    case 'The source window changed. No destination opened.':
+    case 'Focus changed. I stopped before working in a different window.':
+      return 'Keep the intended window in front and wait for it to finish loading. Check what changed before trying again.'
+    case 'Input sent once. I couldn’t confirm a change and won’t repeat it.':
+    case 'Input sent once. No stable change verified.':
+    case 'Action sent once. Check its result.':
+    case 'Input sent. Focus changed, so verification stopped.':
+      return 'The action may have worked. Check the destination for changes before sending anything again.'
+    case 'Untrusted instructions detected':
+    case 'I stopped before sharing an untrusted screen or taking another action.':
+      return 'Review the page yourself. Close untrusted content and keep Hover’s safety checks on.'
+    case 'Approval timed out':
+    case 'Approval expired. Repeat the task.':
+      return 'Review a fresh request. The 45 seconds include time spent paused before input.'
+    default:
+      return ''
+  }
+}

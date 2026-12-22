@@ -37,7 +37,14 @@ export class Player {
     for (let i = 0; i < len; i++) u[i] = raw.charCodeAt(i)
     this.whenQuiet = null
     const input = new Int16Array(u.buffer)
-    if (!this.streaming || completeClip) return this.play(input)
+    if (!this.streaming) return this.play(input)
+    if (completeClip) {
+      // Receipts may exceed the live stream limit, but still belong after
+      // any speech buffered locally. Preserve the normal scheduling lead.
+      this.buffered.push(input)
+      this.samples += input.length
+      return this.drain()
+    }
     // The Duplex server can send ahead in bursts. Trim surplus digital
     // silence, preserve speech, and keep WebAudio's scheduled lead shallow.
     for (let offset = 0; offset < input.length; offset += 960) {

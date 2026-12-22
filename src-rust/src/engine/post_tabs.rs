@@ -14,6 +14,7 @@ enum Scope {
     Posts,
     Headlines,
     TopHeadlines,
+    Items,
     Links,
 }
 
@@ -24,6 +25,8 @@ impl Scope {
             (Self::Posts, false) => "posts",
             (Self::Headlines | Self::TopHeadlines, true) => "headline",
             (Self::Headlines | Self::TopHeadlines, false) => "headlines",
+            (Self::Items, true) => "item",
+            (Self::Items, false) => "items",
             (Self::Links, true) => "link",
             (Self::Links, false) => "links",
         }
@@ -308,9 +311,8 @@ pub(super) fn requested(goal: &str) -> Option<Request> {
         "headline" | "headlines" => Scope::Headlines,
         "post" | "posts" | "article" | "articles" | "stories" | "thread" | "threads"
         | "top posts" | "top post" => Scope::Posts,
-        // Results, videos, repositories and other list items are the page's
-        // repeated links. The reader picks them by structure, not by noun.
-        _ => Scope::Links,
+        "link" | "links" | "top link" | "top links" => Scope::Links,
+        _ => Scope::Items,
     };
     if matches.name("bulk").is_none()
         && limit.is_none()
@@ -729,6 +731,15 @@ impl Run<'_> {
         );
         let mut choices = match scope {
             Scope::Links => (0..links.len()).collect(),
+            // Only literal link requests may include navigation or arbitrary
+            // anchors. Require structural evidence for results and list items.
+            Scope::Items => article_headings(&links).unwrap_or_else(|| {
+                links
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, item)| item.link.heading.then_some(idx))
+                    .collect()
+            }),
             Scope::Posts => post_choices(engine, c, &source, &links).await?,
             Scope::Headlines | Scope::TopHeadlines => {
                 let use_section =
