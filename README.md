@@ -175,7 +175,7 @@ On macOS, you can interrupt Hover even in the middle of a voice call.
 
 ![Move your mouse or type to pause. Press Escape twice quickly to stop the task and end a call.](docs/img/take-control.svg)
 
-**Before a sensitive action**, Safety mode gives you 45 seconds to approve or cancel. That includes sending, buying, deleting and changing access. YOLO mode skips the card for your own requests. Desktop actions from MCP clients still require approval, unless you opt in to [skipping routine client approvals in YOLO](INTEGRATIONS.md#skip-routine-approvals-in-yolo).
+**Before a sensitive action**, Safety mode gives you 45 seconds to approve or cancel. That includes sending, buying, deleting and changing access. YOLO mode skips the card for your own requests, except that a direct voice click or Return key still asks when the control looks like it sends, pays, deletes or confirms something. Desktop actions from MCP clients still require approval, unless you opt in to [skipping routine client approvals in YOLO](INTEGRATIONS.md#skip-routine-approvals-in-yolo).
 
 If the pointer moves during the final check after **Approve once**, Hover pauses. Choose **Resume** within the original 45 seconds. Hover checks the window and target again before sending input. If they changed or approval expired, repeat the request. Press Escape twice quickly to stop.
 

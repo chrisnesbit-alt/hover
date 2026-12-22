@@ -295,6 +295,7 @@ async fn run_screen_vision(
                         "shielded": shielded,
                         "reason": reason,
                         "bounds": frame.display_bounds,
+                        "refresh": triggered && !shielded,
                     }),
                 );
                 let next_shield = (shielded, reason.clone());
@@ -373,7 +374,9 @@ mod tests {
     use uuid::Uuid;
 
     fn sample_jpeg_b64() -> String {
-        STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9])
+        STANDARD.encode([
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9,
+        ])
     }
 
     #[test]
@@ -500,7 +503,9 @@ mod tests {
         opening.connected = true;
         let id = opening.id.clone();
 
-        voice.set_screen_vision(rt.clone(), id.clone(), true).unwrap();
+        voice
+            .set_screen_vision(rt.clone(), id.clone(), true)
+            .unwrap();
 
         let (kind1, state1) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -576,7 +581,9 @@ mod tests {
         opening.connected = true;
         let id = opening.id.clone();
 
-        voice.set_screen_vision(rt.clone(), id.clone(), true).unwrap();
+        voice
+            .set_screen_vision(rt.clone(), id.clone(), true)
+            .unwrap();
 
         // First frame arrives immediately on tick 0.
         let (t1, f1) = tokio::time::timeout(Duration::from_secs(2), rx.recv())

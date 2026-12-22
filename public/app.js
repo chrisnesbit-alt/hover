@@ -2078,6 +2078,7 @@ async function init() {
     vision = new VisionSession({
       send,
       emitFrame: (b64) => voice?.sendVideoFrame(b64),
+      fastRefresh: () => !voice?.duplex,
       onStatus: (next) => {
         visionState = {
           camera: !!next.camera,

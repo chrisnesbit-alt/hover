@@ -2,6 +2,16 @@
 
 All notable changes to Hover are documented here.
 
+## [Unreleased]
+
+### Direct voice actions
+- Direct voice clicks now work in Safety mode. Each one shows the approval card first, instead of being refused.
+- YOLO mode still asks before a direct click or Return key that looks like it sends, pays, deletes or confirms something. Hover reads the real control under the pointer, not only the name the voice model gave.
+- An approval covers one control. If the target changes while the card is open, nothing is sent.
+- After a direct action, the voice model gets the names and positions of up to 18 visible controls, so it can aim the next click without waiting for another picture.
+- Live screen sharing sends the picture taken after an action. The one-per-second limit used to discard it. Duplex still accepts one picture per second, so Hover sends it at the first allowed moment.
+- The local voice log records how long each tool took, with separate times for the check, approval, input and look.
+
 ## [0.9.1] - 2026-12-22
 
 ### Typing on Mac

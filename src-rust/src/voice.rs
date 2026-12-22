@@ -117,11 +117,31 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
                 "Desktop control is paused in Background mode.",
             ));
         }
-        if message.starts_with("Switch to YOLO mode") {
-            return Some((
-                "safety_mode",
-                "Switch to YOLO mode or approve in Hover for direct clicks.",
-            ));
+        let known = match message.as_str() {
+            "Action cancelled" => Some((
+                "declined",
+                "The user declined this action. Do not try it again unless they ask.",
+            )),
+            "Approval timed out" => Some((
+                "approval_expired",
+                "Nobody approved the action in time. Nothing was sent. Ask the user before trying again.",
+            )),
+            "The target moved or the screen changed. I discarded the action." => Some((
+                "desktop_changed",
+                "The target changed before input, so nothing was sent. Look at the latest screen and try once more.",
+            )),
+            "Name the control in label, then try again" => Some((
+                "tool_input",
+                "Hover could not read that control. Put its visible name in label and try again.",
+            )),
+            "Untrusted instructions detected" => Some((
+                "desktop_untrusted",
+                "Hover stopped because it detected untrusted instructions on screen.",
+            )),
+            _ => None,
+        };
+        if known.is_some() {
+            return known;
         }
         if message.starts_with("No recently opened app") {
             return Some((
@@ -807,7 +827,11 @@ impl Voice {
                 id,
                 "tool",
                 "tool_started",
-                if arg_preview.is_empty() { name } else { &arg_preview },
+                if arg_preview.is_empty() {
+                    name
+                } else {
+                    &arg_preview
+                },
                 json!({"callId": permit.call_id, "name": name, "intercepted": "voice_request"}),
             );
             // The provider can request a tool before its final input transcript.
@@ -886,7 +910,8 @@ impl Voice {
             }
         };
         // Fish has a 90-second client tool deadline. Revoke pending input first.
-        let result = tokio::select! {biased;
+        let began = Instant::now();
+        let mut result = tokio::select! {biased;
             _=permit.cancel.cancelled()=>{
                 rt.store.log_voice(
                     &rt.secrets().redactor,
@@ -901,6 +926,13 @@ impl Voice {
             },
             response=timeout(Duration::from_secs(85),rt.interruptible(task))=>response.context("Voice tool timed out").and_then(|v|v)
         };
+        // Timings are for the local voice log. The voice model has no use for them.
+        let stages = result
+            .as_mut()
+            .ok()
+            .and_then(Value::as_object_mut)
+            .and_then(|v| v.remove("timing_ms"))
+            .unwrap_or(Value::Null);
         let receipt_code = receipt(name, &result);
         let summary = tool_result_summary(&result, receipt_code);
         rt.store.log_voice(
@@ -914,6 +946,8 @@ impl Voice {
                 "name": name,
                 "ok": result.is_ok(),
                 "receipt": receipt_code,
+                "ms": began.elapsed().as_millis() as u64,
+                "stages_ms": stages,
             }),
         );
         rt.event(
@@ -930,12 +964,13 @@ impl Voice {
                             Some("camera_on" | "camera_off" | "screen_on" | "screen_off")
                         )
                 }
-                "run_desktop_task" => {
-                    val.get("proposed").is_none() && val["clarification"] != true
-                }
+                "run_desktop_task" => val.get("proposed").is_none() && val["clarification"] != true,
                 _ => false,
             };
-            if mutated {
+            if mutated && val["screen"].is_object() {
+                // The window already settled while its controls were read.
+                self.trigger_screen_refresh();
+            } else if mutated {
                 self.schedule_post_action_refresh(id);
             }
         }
@@ -1417,13 +1452,10 @@ mod tests {
             "background_mode"
         );
         assert_eq!(
-            access_error(
-                "skydive_act",
-                &anyhow::anyhow!("Switch to YOLO mode or approve in Hover for direct clicks")
-            )
-            .unwrap()
-            .0,
-            "safety_mode"
+            access_error("skydive_act", &anyhow::anyhow!("Action cancelled"))
+                .unwrap()
+                .0,
+            "declined"
         );
     }
     #[tokio::test]
@@ -1896,14 +1928,27 @@ mod tests {
             assert!(system_text.contains("point_on_screen"));
             assert!(system_text.contains("skydive_act"));
             assert!(system_text.contains("draw"));
-            let point = tools.iter().find(|t| t["name"] == "point_on_screen").unwrap();
+            let point = tools
+                .iter()
+                .find(|t| t["name"] == "point_on_screen")
+                .unwrap();
             for key in ["x", "y", "w", "h", "label", "style", "persist", "clear"] {
                 assert!(point["parameters"]["properties"][key]["description"]
                     .as_str()
                     .is_some_and(|d| !d.is_empty()));
             }
             let act = tools.iter().find(|t| t["name"] == "skydive_act").unwrap();
-            for key in ["action", "x", "y", "text", "key", "direction", "amount", "app", "label"] {
+            for key in [
+                "action",
+                "x",
+                "y",
+                "text",
+                "key",
+                "direction",
+                "amount",
+                "app",
+                "label",
+            ] {
                 assert!(act["parameters"]["properties"][key]["description"]
                     .as_str()
                     .is_some_and(|d| !d.is_empty()));
@@ -2262,7 +2307,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(pinned, json!({"shown": true, "label": "Pinned", "persist": true}));
+        assert_eq!(
+            pinned,
+            json!({"shown": true, "label": "Pinned", "persist": true})
+        );
         let mut saw_pinned = false;
         while let Ok((kind, v)) = rx.try_recv() {
             if kind == "overlay_annotate" {
@@ -2354,7 +2402,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_call_tracks_last_opened_app_across_skydive_act_and_close_the_window_and_refreshes_vision() {
+    async fn voice_call_tracks_last_opened_app_across_skydive_act_and_close_the_window_and_refreshes_vision(
+    ) {
         use crate::{
             guard::Interlock,
             model::{Action, Frame, Mode, Permissions, Rect, WindowInfo},
@@ -2464,7 +2513,9 @@ mod tests {
         opening.connected = true;
         let id = opening.id.clone();
 
-        voice.set_screen_vision(rt.clone(), id.clone(), true).unwrap();
+        voice
+            .set_screen_vision(rt.clone(), id.clone(), true)
+            .unwrap();
         // Wait for initial tick-0 frame.
         let t1 = timeout(Duration::from_secs(2), rx.recv())
             .await

@@ -3,11 +3,11 @@ use reflexdesk::{
     engine::{Network, Runtime},
     guard::{Interlock, Redactor},
     model::{Action, Frame, Mode, Permissions, Rect, WindowInfo},
-    platform::{DesktopDriver, LiveScreenFrame},
+    platform::{DesktopDriver, DirectTarget, LiveScreenFrame},
     settings::{Keys, Prefs, Speech},
     tools::{
-        argument, client_tool, gemini_function, OVERLAY_ANNOTATE_TTL_MS, SKYDIVE_CLICK_FLASH_TTL_MS,
-        SKYDIVE_PREVIEW_TTL_MS, TOOLS,
+        argument, client_tool, gemini_function, OVERLAY_ANNOTATE_TTL_MS,
+        SKYDIVE_CLICK_FLASH_TTL_MS, SKYDIVE_PREVIEW_TTL_MS, TOOLS,
     },
     voice::Voice,
 };
@@ -352,16 +352,17 @@ fn gemini_function_preserves_point_on_screen_parameter_descriptions() {
         .expect("point_on_screen registered");
     let func = gemini_function(idx);
     let desc = func["description"].as_str().unwrap().to_ascii_lowercase();
-    assert!(desc.contains("draw"), "tool description should mention draw: {desc}");
+    assert!(
+        desc.contains("draw"),
+        "tool description should mention draw: {desc}"
+    );
     assert!(desc.contains("circle"));
     assert!(desc.contains("box"));
     assert!(desc.contains("arrow"));
 
     let props = func["parameters"]["properties"].as_object().unwrap();
     for key in ["x", "y", "w", "h", "label", "style"] {
-        let param_desc = props[key]["description"]
-            .as_str()
-            .unwrap_or_default();
+        let param_desc = props[key]["description"].as_str().unwrap_or_default();
         assert!(
             !param_desc.is_empty(),
             "gemini_function stripped description for parameter {key}"
@@ -373,6 +374,7 @@ fn gemini_function_preserves_point_on_screen_parameter_descriptions() {
 struct RecordingSkydiveDriver {
     log: Mutex<Vec<Value>>,
     open_apps: Mutex<Vec<String>>,
+    target: Mutex<Option<DirectTarget>>,
 }
 
 impl DesktopDriver for RecordingSkydiveDriver {
@@ -419,6 +421,9 @@ impl DesktopDriver for RecordingSkydiveDriver {
                 h: 900.0,
             },
         })
+    }
+    fn skydive_target(&self, _: Option<(f64, f64)>) -> Result<Option<DirectTarget>> {
+        Ok(self.target.lock().unwrap().clone())
     }
     fn skydive_pointer(&self, x: f64, y: f64, kind: &str) -> Result<()> {
         self.log
@@ -540,17 +545,20 @@ async fn skydive_act_enforces_safety_modes_secrets_click_flash_and_last_opened_a
         assert_eq!(ev["label"], "Next");
     }
 
-    // 3. Drive (Safety) mode refuses direct unapproved input.
+    // 3. Drive (Safety) mode asks first, and a refusal sends nothing.
     *rt.mode.lock().unwrap() = Mode::Drive;
-    let drive_err = client_tool(
+    let drive_err = act_and_answer(
         &rt,
-        "skydive_act",
-        json!({"action": "click", "x": 0.4, "y": 0.6}),
+        json!({"action": "click", "x": 0.4, "y": 0.6, "label": "Play"}),
+        false,
     )
     .await
+    .1
     .unwrap_err();
-    assert!(drive_err.to_string().contains("YOLO mode"));
+    assert_eq!(drive_err.to_string(), "Action cancelled");
     assert!(driver.log.lock().unwrap().is_empty());
+    assert_eq!(rt.lock.state(), "idle");
+    while rx.try_recv().is_ok() {}
 
     // 4. Yolo mode executes atomic gestures, normalizes 0..1000, and flashes overlay_annotate.
     *rt.mode.lock().unwrap() = Mode::Yolo;
@@ -578,7 +586,7 @@ async fn skydive_act_enforces_safety_modes_secrets_click_flash_and_last_opened_a
     let dbl = client_tool(
         &rt,
         "skydive_act",
-        json!({"action": "double_click", "x": 0.3, "y": 0.4}),
+        json!({"action": "double_click", "x": 0.3, "y": 0.4, "label": "Notes"}),
     )
     .await
     .unwrap();
@@ -589,7 +597,7 @@ async fn skydive_act_enforces_safety_modes_secrets_click_flash_and_last_opened_a
     let rclick = client_tool(
         &rt,
         "skydive_act",
-        json!({"action": "right_click", "x": "200", "y": "800"}),
+        json!({"action": "right_click", "x": "200", "y": "800", "label": "File"}),
     )
     .await
     .unwrap();
@@ -672,15 +680,29 @@ async fn skydive_act_enforces_safety_modes_secrets_click_flash_and_last_opened_a
     assert_eq!(closed["closed"], true);
 
     // After closing, a second close_app("last") has no stale target.
-    let no_more = client_tool(&rt, "skydive_act", json!({"action": "close_app", "app": ""})).await;
+    let no_more = client_tool(
+        &rt,
+        "skydive_act",
+        json!({"action": "close_app", "app": ""}),
+    )
+    .await;
     assert!(no_more.is_err());
 
     // Verify exact driver dispatch sequence (no leaked secret or blocked calls).
     let ops = driver.log.lock().unwrap().clone();
     assert_eq!(ops.len(), 8);
-    assert_eq!(ops[0], json!({"op": "pointer", "kind": "click", "x": 0.75, "y": 0.25}));
-    assert_eq!(ops[1], json!({"op": "pointer", "kind": "double_click", "x": 0.3, "y": 0.4}));
-    assert_eq!(ops[2], json!({"op": "pointer", "kind": "right_click", "x": 0.2, "y": 0.8}));
+    assert_eq!(
+        ops[0],
+        json!({"op": "pointer", "kind": "click", "x": 0.75, "y": 0.25})
+    );
+    assert_eq!(
+        ops[1],
+        json!({"op": "pointer", "kind": "double_click", "x": 0.3, "y": 0.4})
+    );
+    assert_eq!(
+        ops[2],
+        json!({"op": "pointer", "kind": "right_click", "x": 0.2, "y": 0.8})
+    );
     assert_eq!(ops[3], json!({"op": "type", "text": "hello world"}));
     assert_eq!(ops[4], json!({"op": "key", "chord": "cmd+l"}));
     assert_eq!(
@@ -719,11 +741,41 @@ async fn skydive_act_camera_and_screen_toggles_emit_vision_command_across_modes(
     );
 
     let cases = [
-        (Mode::Drive, "camera_on", "camera", true, "Turned camera on."),
-        (Mode::DryRun, "camera_off", "camera", false, "Turned camera off."),
-        (Mode::Guide, "screen_on", "screen", true, "Turned live screen on."),
-        (Mode::Background, "screen_off", "screen", false, "Turned live screen off."),
-        (Mode::Yolo, "screen_on", "screen", true, "Turned live screen on."),
+        (
+            Mode::Drive,
+            "camera_on",
+            "camera",
+            true,
+            "Turned camera on.",
+        ),
+        (
+            Mode::DryRun,
+            "camera_off",
+            "camera",
+            false,
+            "Turned camera off.",
+        ),
+        (
+            Mode::Guide,
+            "screen_on",
+            "screen",
+            true,
+            "Turned live screen on.",
+        ),
+        (
+            Mode::Background,
+            "screen_off",
+            "screen",
+            false,
+            "Turned live screen off.",
+        ),
+        (
+            Mode::Yolo,
+            "screen_on",
+            "screen",
+            true,
+            "Turned live screen on.",
+        ),
     ];
     for (mode, action, source, enabled, detail) in cases {
         *rt.mode.lock().unwrap() = mode;
@@ -790,4 +842,164 @@ fn runtime_export_transcript_to_dir_creates_redacted_txt_file() {
     assert!(written.contains("Hover: Saving your transcript now."));
     assert!(!written.contains("chris@example.com"));
     assert!(!written.contains("vision-secret-token-42"));
+}
+
+/// Run one direct action and answer its approval card. Returns the card.
+async fn act_and_answer(
+    rt: &Arc<Runtime>,
+    args: Value,
+    allow: bool,
+) -> (Option<reflexdesk::model::Review>, Result<Value>) {
+    let task = {
+        let rt = rt.clone();
+        tokio::spawn(async move { client_tool(&rt, "skydive_act", args).await })
+    };
+    let mut card = None;
+    for _ in 0..200 {
+        if let Some(found) = rt.card() {
+            rt.respond(&found.nonce, allow).unwrap();
+            card = Some(found);
+            break;
+        }
+        if task.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    (card, task.await.unwrap())
+}
+
+fn direct_runtime(mode: Mode) -> (tempfile::TempDir, Arc<RecordingSkydiveDriver>, Arc<Runtime>) {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(RecordingSkydiveDriver::default());
+    let rt = Arc::new(
+        Runtime::new(
+            dir.path().into(),
+            driver.clone(),
+            Keys::default(),
+            Prefs {
+                embedding: false,
+                ..Prefs::default()
+            },
+            Arc::new(Network),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap(),
+    );
+    *rt.mode.lock().unwrap() = mode;
+    (dir, driver, rt)
+}
+
+fn control(role: &str, label: &str) -> DirectTarget {
+    DirectTarget {
+        app: "Mail".into(),
+        role: role.into(),
+        label: label.into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn yolo_direct_click_asks_when_the_real_control_is_irreversible() {
+    let (_dir, driver, rt) = direct_runtime(Mode::Yolo);
+    let click = json!({"action": "click", "x": 0.5, "y": 0.5, "label": "Archive tab"});
+
+    // The model's name sounds harmless. The control under the pointer is not.
+    *driver.target.lock().unwrap() = Some(control("AXButton", "Delete forever"));
+    let (card, out) = act_and_answer(&rt, click.clone(), false).await;
+    assert!(card.unwrap().details.contains("Delete forever"));
+    assert!(out.is_err());
+    assert!(driver.log.lock().unwrap().is_empty());
+
+    let (card, out) = act_and_answer(&rt, click.clone(), true).await;
+    assert!(card.is_some());
+    let out = out.unwrap();
+    assert_eq!(out["approved"], true);
+    assert_eq!(out["control"], "Delete forever");
+    assert_eq!(driver.log.lock().unwrap().len(), 1);
+
+    // A routine control goes straight through and names what was clicked.
+    *driver.target.lock().unwrap() = Some(control("AXButton", "Inbox"));
+    let (card, out) = act_and_answer(&rt, click, true).await;
+    assert!(card.is_none());
+    let out = out.unwrap();
+    assert_eq!(out["control"], "Inbox");
+    assert!(out["timing_ms"]["total"].is_u64());
+    assert_eq!(rt.lock.state(), "idle");
+}
+
+#[tokio::test]
+async fn approval_does_not_carry_over_to_a_control_that_moved() {
+    let (_dir, driver, rt) = direct_runtime(Mode::Drive);
+    *driver.target.lock().unwrap() = Some(control("AXButton", "Reply"));
+    let task = {
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            let args = json!({"action": "click", "x": 0.5, "y": 0.5, "label": "Reply"});
+            client_tool(&rt, "skydive_act", args).await
+        })
+    };
+    while rt.card().is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    *driver.target.lock().unwrap() = Some(control("AXButton", "Delete"));
+    rt.respond(&rt.card().unwrap().nonce, true).unwrap();
+    let error = task.await.unwrap().unwrap_err().to_string();
+    assert!(error.starts_with("The target moved"), "{error}");
+    assert!(driver.log.lock().unwrap().is_empty());
+    assert_eq!(rt.lock.state(), "idle");
+}
+
+#[tokio::test]
+async fn return_asks_in_chats_and_dialogs_but_not_in_search() {
+    let (_dir, driver, rt) = direct_runtime(Mode::Yolo);
+    let enter = json!({"action": "key", "key": "enter"});
+    let field = |role: &str, label: &str| DirectTarget {
+        editable: true,
+        ..control(role, label)
+    };
+    let cases = [
+        (Some(field("AXTextArea", "Type a message")), true),
+        (Some(field("AXSearchField", "Search messages")), false),
+        (Some(field("AXTextField", "Address and search bar")), false),
+        (
+            Some(DirectTarget {
+                default_button: "Delete".into(),
+                ..field("AXTextField", "Name")
+            }),
+            true,
+        ),
+        (Some(control("AXButton", "Buy now")), true),
+        // Hover could not tell what has the focus.
+        (None, true),
+    ];
+    for (target, asks) in cases {
+        *driver.target.lock().unwrap() = target.clone();
+        let (card, _) = act_and_answer(&rt, enter.clone(), false).await;
+        assert_eq!(card.is_some(), asks, "{target:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_stop_while_the_card_is_open_removes_it_and_sends_nothing() {
+    let (_dir, driver, rt) = direct_runtime(Mode::Drive);
+    let task = {
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            client_tool(
+                &rt,
+                "skydive_act",
+                json!({"action": "type", "text": "hello"}),
+            )
+            .await
+        })
+    };
+    while rt.card().is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    rt.stop();
+    assert!(task.await.unwrap().is_err());
+    assert!(rt.card().is_none());
+    assert!(driver.log.lock().unwrap().is_empty());
+    assert_eq!(rt.lock.state(), "idle");
 }

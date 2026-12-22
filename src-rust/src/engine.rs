@@ -72,29 +72,29 @@ pub(crate) fn save_transcript_request(goal: &str) -> bool {
     static VERB: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(?:save|export|write|dump|download)\b").unwrap()
     });
-    static EXPLICIT_TRANSCRIPT: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| {
+    static EXPLICIT_TRANSCRIPT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+        || {
             regex::Regex::new(
                 r"(?i)\b(?:transcript|chat\s+history|chat\s+log|conversation\s+history|conversation\s+log|voice\s+history|voice\s+transcript)\b",
             )
             .unwrap()
-        });
+        },
+    );
     static OUR_CHAT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"(?i)\b(?:this|our|the|my|current|hover'?s?)\s+(?:chat|conversation|voice\s+chat|dialogue|discussion)\b",
         )
         .unwrap()
     });
-    static OTHER_APP_OR_DEST: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| {
-            regex::Regex::new(concat!(
+    static OTHER_APP_OR_DEST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
                 r"(?i)\b(?:slack|discord|whatsapp|imessage|messages|telegram|teams|zoom|",
                 r"chatgpt|claude|grok|safari|chrome|firefox|browser|gmail|notion|notes|",
                 r"desktop|documents|google\s+drive|dropbox|icloud|clipboard|spreadsheet|csv|pdf|workflow)\b",
                 r"|\bto\s+(?:my\s+|the\s+)?(?:email|mail)\b"
             ))
             .unwrap()
-        });
+    });
     static DEST_OR_FMT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(?:downloads?|txt|text\s+file|\.txt)\b").unwrap()
     });
@@ -317,7 +317,7 @@ pub fn understand(intent: &str, confidence: f64, plan: bool, said: &str) -> Unde
     out
 }
 
-fn review_expiry() -> i64 {
+pub(crate) fn review_expiry() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
         + REVIEW_TTL as i64 * 1000
 }
@@ -1620,7 +1620,26 @@ impl Runtime {
         self.changed.notify_waiters();
         Ok(())
     }
-    fn dismiss(&self, t: u64) {
+    /// Show the local approval card for the run that holds `ticket` and wait
+    /// for the answer. Only `respond` can give one.
+    pub(crate) async fn ask_review(&self, ticket: u64, card: Review) -> Result<Instant> {
+        let deadline = Instant::now() + Duration::from_secs(REVIEW_TTL);
+        let (tx, rx) = oneshot::channel();
+        ensure!(self.lock.reviewing(ticket), "Run paused or stopped");
+        *self.pending.lock().unwrap() = Some(Pending {
+            card: card.clone(),
+            ticket,
+            created: Instant::now(),
+            answer: tx,
+        });
+        self.event("review", json!(card));
+        let approved = tokio::time::timeout_at(deadline.into(), rx)
+            .await
+            .context("Approval timed out")??;
+        ensure!(approved, "Action cancelled");
+        Ok(deadline)
+    }
+    pub(crate) fn dismiss(&self, t: u64) {
         let mut pending = self.pending.lock().unwrap();
         if pending.as_ref().is_some_and(|v| v.ticket == t) {
             pending.take();
@@ -2015,42 +2034,39 @@ impl Runtime {
         // guess can suppress the initial view or rewrite the task.
         let lane_bound =
             first_look.route.starts_with("lane.") && !first_look.route.starts_with("lane.desktop.");
-        let understood = if direct.is_none()
-            && origin != Origin::Mcp
-            && !save_transcript_said
-            && lane_bound
-        {
-            let (keys, prefs) = (self.secrets(), self.preferences());
-            let session = Session {
-                http: &self.http,
-                k: &keys,
-                p: &prefs,
-                store: &self.store,
-            };
-            let context = PlanningContext {
-                prior_turns: chat
-                    .map(|chat| chat.lock().unwrap().turns.iter().cloned().collect())
-                    .unwrap_or_default(),
-                ..Default::default()
-            };
-            let classify = crate::trace::scope(
-                trace.clone(),
-                Box::pin(self.brain.understand(&session, said, &context)),
-            );
-            tokio::pin!(classify);
-            loop {
-                let changed = self.lock.notified();
-                ensure!(self.lock.emergencies() == emergency, "Stopped");
-                tokio::select! {
-                    biased;
-                    _ = stops.changed() => bail!("Stopped"),
-                    _ = changed => continue,
-                    answer = &mut classify => break answer,
+        let understood =
+            if direct.is_none() && origin != Origin::Mcp && !save_transcript_said && lane_bound {
+                let (keys, prefs) = (self.secrets(), self.preferences());
+                let session = Session {
+                    http: &self.http,
+                    k: &keys,
+                    p: &prefs,
+                    store: &self.store,
+                };
+                let context = PlanningContext {
+                    prior_turns: chat
+                        .map(|chat| chat.lock().unwrap().turns.iter().cloned().collect())
+                        .unwrap_or_default(),
+                    ..Default::default()
+                };
+                let classify = crate::trace::scope(
+                    trace.clone(),
+                    Box::pin(self.brain.understand(&session, said, &context)),
+                );
+                tokio::pin!(classify);
+                loop {
+                    let changed = self.lock.notified();
+                    ensure!(self.lock.emergencies() == emergency, "Stopped");
+                    tokio::select! {
+                        biased;
+                        _ = stops.changed() => bail!("Stopped"),
+                        _ = changed => continue,
+                        answer = &mut classify => break answer,
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         let request = understood
             .as_ref()
             .and_then(|u| u.canonical.as_deref())
@@ -2179,15 +2195,12 @@ impl Runtime {
                 resume_grok || post_tabs.is_some() || save_transcript,
                 |mode, prefs| {
                     ensure!(
-                        !phone_button
-                            || (mode == Mode::Drive && prefs.screen && !prefs.local_only),
+                        !phone_button || (mode == Mode::Drive && prefs.screen && !prefs.local_only),
                         "Phone needs Safety mode and desktop access"
                     );
                     Ok(())
                 },
-                || {
-                    stops.has_changed().unwrap_or(true) || self.lock.emergencies() != emergency
-                },
+                || stops.has_changed().unwrap_or(true) || self.lock.emergencies() != emergency,
             )
             .await?;
         if origin != Origin::Mcp
@@ -2636,9 +2649,8 @@ impl Runtime {
         }
 
         let entry_count = lines.len();
-        let stamp_fmt = time::macros::format_description!(
-            "[year]-[month]-[day]-[hour][minute][second]"
-        );
+        let stamp_fmt =
+            time::macros::format_description!("[year]-[month]-[day]-[hour][minute][second]");
         let stamp = now
             .format(&stamp_fmt)
             .unwrap_or_else(|_| "0000-00-00-000000".into());
@@ -2978,23 +2990,7 @@ impl Run<'_> {
         }
     }
     async fn review(&self, card: Review) -> Result<Instant> {
-        let deadline = Instant::now() + Duration::from_secs(REVIEW_TTL);
-        let (tx, rx) = oneshot::channel();
-        ensure!(
-            self.engine.lock.reviewing(self.ticket),
-            "Run paused or stopped"
-        );
-        *self.engine.pending.lock().unwrap() = Some(Pending {
-            card: card.clone(),
-            ticket: self.ticket,
-            created: Instant::now(),
-            answer: tx,
-        });
-        self.engine.event("review", json!(card));
-        let approved = tokio::time::timeout_at(deadline.into(), rx)
-            .await
-            .context("Approval timed out")??;
-        ensure!(approved, "Action cancelled");
+        let deadline = self.engine.ask_review(self.ticket, card).await?;
         tokio::time::timeout_at(deadline.into(), self.ready())
             .await
             .context("Approval expired. Repeat the task.")??;
@@ -4253,10 +4249,9 @@ mod asset_tests {
         let filename = exported["filename"].as_str().unwrap();
         assert!(filename.starts_with("Hover-Transcript-"));
         assert!(filename.ends_with(".txt"));
-        assert!(exported["message"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("Saved conversation transcript to Downloads/{filename} (2 entries).")));
+        assert!(exported["message"].as_str().unwrap().contains(&format!(
+            "Saved conversation transcript to Downloads/{filename} (2 entries)."
+        )));
         let text = std::fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
         assert!(text.contains("User: Can you save this? Contact [address]"));
         assert!(text.contains("Hover: Done, redacted [private] cleanly."));
@@ -4278,7 +4273,10 @@ mod asset_tests {
             rt_clone.lock.finish(prev);
             rt_clone.dismiss(prev);
         });
-        let (next_ticket, _, _) = rt.acquire_run_slot("req-wait-ok", false, |_, _| Ok(()), || false).await.unwrap();
+        let (next_ticket, _, _) = rt
+            .acquire_run_slot("req-wait-ok", false, |_, _| Ok(()), || false)
+            .await
+            .unwrap();
         assert_ne!(next_ticket, prev);
         rt.lock.finish(next_ticket);
         rt.dismiss(next_ticket);
@@ -4288,7 +4286,10 @@ mod asset_tests {
         let stale = rt.lock.begin().unwrap();
         *rt.active.lock().unwrap() = Some(stale);
         rt.stop_task();
-        let (reaped_ticket, _, _) = rt.acquire_run_slot("req-reap-ok", false, |_, _| Ok(()), || false).await.unwrap();
+        let (reaped_ticket, _, _) = rt
+            .acquire_run_slot("req-reap-ok", false, |_, _| Ok(()), || false)
+            .await
+            .unwrap();
         assert_ne!(reaped_ticket, stale);
         rt.lock.finish(reaped_ticket);
         rt.dismiss(reaped_ticket);
@@ -4296,7 +4297,10 @@ mod asset_tests {
         // 3. A genuinely live task that does not finish within TASK_CLOSE_WAIT still errors cleanly.
         let stuck = rt.lock.begin().unwrap();
         *rt.active.lock().unwrap() = Some(stuck);
-        let err = rt.acquire_run_slot("req-still-busy", false, |_, _| Ok(()), || false).await.unwrap_err();
+        let err = rt
+            .acquire_run_slot("req-still-busy", false, |_, _| Ok(()), || false)
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), "The previous task is still closing");
         rt.lock.finish(stuck);
         rt.dismiss(stuck);

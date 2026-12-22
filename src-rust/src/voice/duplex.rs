@@ -221,7 +221,10 @@ mod tests {
                 assert_eq!(tool["parameters"]["properties"]["x"]["type"], "number");
                 assert_eq!(tool["parameters"]["properties"]["y"]["type"], "number");
                 assert_eq!(tool["parameters"]["properties"]["style"]["type"], "string");
-                assert_eq!(tool["parameters"]["properties"]["persist"]["type"], "boolean");
+                assert_eq!(
+                    tool["parameters"]["properties"]["persist"]["type"],
+                    "boolean"
+                );
                 assert_eq!(tool["parameters"]["properties"]["clear"]["type"], "boolean");
             }
             if name == "skydive_act" {

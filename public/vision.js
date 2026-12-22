@@ -2,6 +2,8 @@ export const MAX_JPEG_BYTES = 44 * 1024
 export const MAX_DATACHANNEL_BYTES = 64 * 1024
 export const MAX_PREVIEW_B64_CHARS = 96_000
 export const FRAME_INTERVAL_MS = 1000
+// The capture loop already spaces these by 350 ms. Leave room for timer jitter.
+export const REFRESH_GAP_MS = 300
 export const QUALITY_STEPS = [0.78, 0.65, 0.52, 0.40]
 export const FALLBACK_QUALITY = 0.28
 export const CAM_WIDTH = 640
@@ -221,6 +223,7 @@ export class VisionSession {
     createVideo = defaultCreateVideo,
     loadImage = defaultLoadImage,
     intervalMs = FRAME_INTERVAL_MS,
+    fastRefresh = () => true,
     maxBytes = MAX_JPEG_BYTES,
     now = () => Date.now(),
   } = {}) {
@@ -233,6 +236,8 @@ export class VisionSession {
     this.createVideo = createVideo
     this.loadImage = loadImage
     this.intervalMs = intervalMs
+    this.fastRefresh = fastRefresh
+    this.refreshTimer = null
     this.maxBytes = maxBytes
     this.now = now
 
@@ -509,7 +514,29 @@ export class VisionSession {
       this.broadcastStatus()
       if (this.camera) this.sendPreview(this.lastPreviewJpeg)
     }
-    if (!this.camera && jpeg) void this.tick()
+    if (!jpeg) return
+    // Hover marks the picture it takes after its own click or key press.
+    if (payload.refresh === true) this.refreshSoon()
+    else if (!this.camera) void this.tick()
+  }
+
+  // The normal one-per-second limit used to discard the picture that shows
+  // what an action did. Send it now, or at the first moment the service
+  // accepts another frame. Duplex discards frames that arrive any faster.
+  refreshSoon() {
+    clearTimeout(this.refreshTimer)
+    this.refreshTimer = null
+    const gap = this.fastRefresh() ? REFRESH_GAP_MS : this.intervalMs
+    const wait = this.lastSentAt ? gap - (this.now() - this.lastSentAt) : 0
+    if (wait <= 0 && !this.sending) {
+      void this.tick(gap)
+      return
+    }
+    const epoch = this.epoch
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null
+      if (epoch === this.epoch) void this.tick(gap)
+    }, Math.max(wait, 20))
   }
 
   encodeCameraOnly() {
@@ -545,10 +572,10 @@ export class VisionSession {
     return encodeCanvasJpeg(this.compositeCanvas, { maxBytes: this.maxBytes })
   }
 
-  async tick() {
+  async tick(gap = this.intervalMs - 40) {
     if ((!this.camera && !this.screen) || !this.sessionId || this.sending) return false
     const now = this.now()
-    if (this.lastSentAt && now - this.lastSentAt < this.intervalMs - 40) return false
+    if (this.lastSentAt && now - this.lastSentAt < gap) return false
     const epoch = this.epoch
     this.sending = true
     try {
@@ -612,6 +639,8 @@ export class VisionSession {
       clearInterval(this.timer)
       this.timer = null
     }
+    clearTimeout(this.refreshTimer)
+    this.refreshTimer = null
     this.teardownCamera()
     this.screen = false
     this.shielded = false

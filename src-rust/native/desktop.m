@@ -2592,6 +2592,110 @@ int rd_skydive_focus_guard(void) {
     }
 }
 
+static NSString *directLabel(AXUIElementRef el, BOOL editable) {
+    // The value of a text field is the person's own writing. Leave it out.
+    NSArray *names = editable ? @[@"AXTitle", @"AXDescription", @"AXPlaceholderValue", @"AXHelp"]
+                              : @[@"AXTitle", @"AXDescription", @"AXValue", @"AXHelp"];
+    for (NSString *name in names) {
+        NSString *text = validText(attribute(el, name));
+        if (text.length)
+            return text;
+    }
+    if (editable)
+        return @"";
+    // Web buttons often keep their name in a child text element.
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:(__bridge id)el];
+    NSMutableArray *words = [NSMutableArray new];
+    for (NSUInteger i = 0; i < queue.count && i < 24 && words.count < 4; i++) {
+        AXUIElementRef e = (__bridge AXUIElementRef)queue[i];
+        if (i && [validText(attribute(e, @"AXRole")) isEqual:@"AXStaticText"]) {
+            NSString *text = validText(attribute(e, @"AXValue"));
+            if (text.length)
+                [words addObject:text];
+            continue;
+        }
+        id children = attribute(e, @"AXChildren");
+        if ([children isKindOfClass:NSArray.class])
+            for (id child in children)
+                if (queue.count < 24)
+                    [queue addObject:child];
+    }
+    return [words componentsJoinedByString:@" "];
+}
+
+// Name the control under a Quartz point, or the focused control, before a
+// direct Skydive action. Reads one element and its close relatives only.
+char *rd_skydive_target(bool pointed, double x, double y) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted())
+            return NULL;
+        AXUIElementRef sys = AXUIElementCreateSystemWide();
+        if (!sys)
+            return NULL;
+        AXUIElementSetMessagingTimeout(sys, 0.08);
+        id found = nil;
+        if (pointed) {
+            AXUIElementRef hit = NULL;
+            if (AXUIElementCopyElementAtPosition(sys, (float)x, (float)y, &hit) == kAXErrorSuccess && hit)
+                found = CFBridgingRelease(hit);
+        } else {
+            found = attribute(sys, @"AXFocusedUIElement");
+        }
+        CFRelease(sys);
+        if (!found)
+            return NULL;
+        static NSSet *controls, *fields;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            controls = [NSSet setWithArray:@[
+                @"AXButton", @"AXLink", @"AXMenuItem", @"AXMenuButton", @"AXPopUpButton", @"AXCheckBox",
+                @"AXRadioButton", @"AXTab", @"AXMenuBarItem", @"AXDockItem", @"AXSwitch"
+            ]];
+            fields = [NSSet setWithArray:@[ @"AXTextField", @"AXTextArea", @"AXSearchField", @"AXComboBox" ]];
+        });
+        id chosen = found;
+        id step = found;
+        for (int depth = 0; depth < 6 && step; depth++) {
+            NSString *role = validText(attribute((__bridge AXUIElementRef)step, @"AXRole"));
+            if ([controls containsObject:role] || [fields containsObject:role]) {
+                chosen = step;
+                break;
+            }
+            if ([@[ @"AXWindow", @"AXWebArea", @"AXApplication" ] containsObject:role])
+                break;
+            step = attribute((__bridge AXUIElementRef)step, @"AXParent");
+        }
+        AXUIElementRef el = (__bridge AXUIElementRef)chosen;
+        AXUIElementSetMessagingTimeout(el, 0.08);
+        NSString *role = validText(attribute(el, @"AXRole"));
+        if ([validText(attribute(el, @"AXSubrole")) isEqual:@"AXSearchField"])
+            role = @"AXSearchField";
+        BOOL editable = [fields containsObject:role];
+        pid_t pid = 0;
+        AXUIElementGetPid(el, &pid);
+        NSString *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid].localizedName ?: @"";
+        id window = attribute(el, @"AXWindow");
+        NSString *title = window ? validText(attribute((__bridge AXUIElementRef)window, @"AXTitle")) : @"";
+        id button = nil;
+        if (!pointed) {
+            // Return presses the default button of a sheet before its window's.
+            id sheet = attribute(el, @"AXTopLevelUIElement");
+            if (sheet)
+                button = attribute((__bridge AXUIElementRef)sheet, @"AXDefaultButton");
+            if (!button && window)
+                button = attribute((__bridge AXUIElementRef)window, @"AXDefaultButton");
+        }
+        return encoded(@{
+            @"app" : app,
+            @"title" : title,
+            @"role" : role,
+            @"label" : directLabel(el, editable),
+            @"default_button" : button ? directLabel((__bridge AXUIElementRef)button, NO) : @"",
+            @"editable" : @(editable)
+        });
+    }
+}
+
 static BOOL focusedBrowserMatchesWindow(int pid, uint32_t wid, id focused) {
     NSDictionary *front = browserFront();
     if ([front[@"pid"] intValue] == pid && [front[@"id"] unsignedIntValue] == wid)

@@ -264,7 +264,7 @@ const header = (label, hint, extra = '') =>
 const setup = `<section class="intro" id="setup" hidden>
     <div class="intro-head"><h2>Quick setup</h2><button type="button" class="soft intro-wizard-btn" data-action="open-permissions-wizard">${icon('shield-check')}<span>Guided permissions</span><span class="intro-perm-count" id="setup-perm-count"></span></button><button class="quiet" data-tab="connections">Choose a model ${icon('arrow-right')}</button><button data-action="skip" class="quiet">Skip for now</button></div>
     <div class="intro-row">${icon('monitor')}<div><strong>Control this computer</strong><p id="access-hint"></p></div><div class="button-row" id="access-steps"></div></div>
-    <div class="intro-row">${icon('lightning')}<div><strong>Run without asking</strong><p>Run typed and voice actions without asking, including purchases. Share active window labels with your model.</p></div><button class="primary" data-action="start-yolo">Use YOLO</button></div>
+    <div class="intro-row">${icon('lightning')}<div><strong>Run without asking</strong><p>Run typed and voice actions without asking, including purchases. Direct voice clicks still ask before sending, paying or deleting. Share active window labels with your model.</p></div><button class="primary" data-action="start-yolo">Use YOLO</button></div>
 </section>`
 const starters = `<div class="starters">
   <h2>Try a task</h2>

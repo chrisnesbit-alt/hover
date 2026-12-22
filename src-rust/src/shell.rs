@@ -190,6 +190,7 @@ impl OverlayState {
                 .takeover_until
                 .is_some_and(|until| std::time::Instant::now() < until)
     }
+    #[cfg(test)]
     fn begin_annotation(&mut self) {
         self.begin_annotation_mode(false);
     }
@@ -260,14 +261,18 @@ impl VoiceTranscriptBuffer {
         let text = std::mem::take(&mut self.text);
         Some((session_id, role, text))
     }
-    fn push(&mut self, session_id: &str, role: &str, chunk: &str) -> Option<(String, String, String)> {
-        let flushed = if !self.text.is_empty()
-            && (self.session_id != session_id || self.role != role)
-        {
-            self.take()
-        } else {
-            None
-        };
+    fn push(
+        &mut self,
+        session_id: &str,
+        role: &str,
+        chunk: &str,
+    ) -> Option<(String, String, String)> {
+        let flushed =
+            if !self.text.is_empty() && (self.session_id != session_id || self.role != role) {
+                self.take()
+            } else {
+                None
+            };
         if self.text.is_empty() {
             self.session_id = session_id.to_owned();
             self.role = role.to_owned();
@@ -721,7 +726,11 @@ fn expand_overlay(app: &AppHandle) {
             .ok()
             .and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten())
             .or_else(|| app.primary_monitor().ok().flatten())
-            .or_else(|| app.available_monitors().ok().and_then(|m| m.into_iter().next()));
+            .or_else(|| {
+                app.available_monitors()
+                    .ok()
+                    .and_then(|m| m.into_iter().next())
+            });
         if let Some(m) = monitor {
             let area = m.work_area();
             let _ = w.set_size(area.size);
@@ -1927,8 +1936,7 @@ impl Desktop {
                     && matches!(rt.preferences().voice, Speech::Fish | Speech::Duplex)
                 {
                     let redactor = rt.secrets().redactor;
-                    let text = redactor
-                        .display(&crate::model::short(arg(&data, "text")?, 4000));
+                    let text = redactor.display(&crate::model::short(arg(&data, "text")?, 4000));
                     let role = if data["role"] == "user" {
                         "user"
                     } else {
@@ -1936,10 +1944,7 @@ impl Desktop {
                     };
                     let is_final = data["final"] != false;
                     let segment = data["segmentId"].as_str().filter(|s| s.len() <= 180);
-                    if role == "user"
-                        && is_final
-                        && rt.preferences().voice == Speech::Fish
-                    {
+                    if role == "user" && is_final && rt.preferences().voice == Speech::Fish {
                         request_fish_voice(app, &data["id"], &json!(&text), None);
                     }
                     if is_final && !text.trim().is_empty() {
@@ -1968,10 +1973,8 @@ impl Desktop {
             "voice_diag" if label == "widget" => {
                 let id = data["id"].as_str().unwrap_or("");
                 if !id.is_empty() && self.voice.current(id) {
-                    let raw_kind = crate::model::short(
-                        data["kind"].as_str().unwrap_or("diag").trim(),
-                        64,
-                    );
+                    let raw_kind =
+                        crate::model::short(data["kind"].as_str().unwrap_or("diag").trim(), 64);
                     let kind_str = match raw_kind.as_str() {
                         "function_call_received"
                         | "function_call_dropped"
@@ -1982,8 +1985,7 @@ impl Desktop {
                         _ => "diag",
                     };
                     let redactor = rt.secrets().redactor;
-                    let name =
-                        crate::model::short(data["name"].as_str().unwrap_or("").trim(), 80);
+                    let name = crate::model::short(data["name"].as_str().unwrap_or("").trim(), 80);
                     let call_id =
                         crate::model::short(data["callId"].as_str().unwrap_or("").trim(), 160);
                     let detail = redactor.display(&crate::model::short(
@@ -2011,8 +2013,7 @@ impl Desktop {
                             "service": rt.preferences().voice,
                         }),
                     );
-                    if let Some((msg, error)) =
-                        voice_diag_notice(kind_str, &name, &detail, pre_ipc)
+                    if let Some((msg, error)) = voice_diag_notice(kind_str, &name, &detail, pre_ipc)
                     {
                         rt.event("notice", json!({"message": msg, "error": error}));
                     }
@@ -2749,14 +2750,12 @@ fn startup(app: &AppHandle) -> Result<()> {
                 previous = state;
             }
             let (phys, esc) = crate::platform::physical_input_counts();
-            let annotated_for = handle
-                .try_state::<Desktop>()
-                .and_then(|d| {
-                    let st = d.overlay.lock().unwrap();
-                    st.annotated
-                        .then_some(st.annotated_at.map(|at| at.elapsed()))
-                        .flatten()
-                });
+            let annotated_for = handle.try_state::<Desktop>().and_then(|d| {
+                let st = d.overlay.lock().unwrap();
+                st.annotated
+                    .then_some(st.annotated_at.map(|at| at.elapsed()))
+                    .flatten()
+            });
             if let Some(elapsed) = annotated_for {
                 if elapsed >= Duration::from_millis(600) {
                     if esc > last_esc {
@@ -3083,10 +3082,22 @@ mod profile_tests {
         assert_eq!(super::widget_height("compact", 72., Some(260), true), 260.);
         assert_eq!(super::widget_height("compact", 72., Some(400), false), 260.);
         assert_eq!(super::widget_size("compact", None).unwrap(), (184., 72.));
-        assert_eq!(super::widget_size("compact", Some(60)).unwrap(), (100., 72.));
-        assert_eq!(super::widget_size("compact", Some(268)).unwrap(), (268., 72.));
-        assert_eq!(super::widget_size("compact", Some(392)).unwrap(), (392., 72.));
-        assert_eq!(super::widget_size("compact", Some(500)).unwrap(), (392., 72.));
+        assert_eq!(
+            super::widget_size("compact", Some(60)).unwrap(),
+            (100., 72.)
+        );
+        assert_eq!(
+            super::widget_size("compact", Some(268)).unwrap(),
+            (268., 72.)
+        );
+        assert_eq!(
+            super::widget_size("compact", Some(392)).unwrap(),
+            (392., 72.)
+        );
+        assert_eq!(
+            super::widget_size("compact", Some(500)).unwrap(),
+            (392., 72.)
+        );
     }
 
     #[test]
@@ -3109,9 +3120,11 @@ mod profile_tests {
 
     #[test]
     fn target_reticle_clears_annotation_state_and_allows_clean_retire() {
-        let mut st = super::OverlayState::default();
-        st.camera = true;
-        st.screen = true;
+        let mut st = super::OverlayState {
+            camera: true,
+            screen: true,
+            ..Default::default()
+        };
 
         // Skydive annotation activates full-screen overlay state.
         st.begin_annotation();
@@ -3225,13 +3238,28 @@ mod profile_tests {
 
     #[test]
     fn voice_diag_notifies_only_for_dropped_or_pre_ipc_tool_failures() {
-        assert!(super::should_notify_voice_diag("function_call_dropped", None));
-        assert!(super::should_notify_voice_diag("function_call_error", Some(true)));
+        assert!(super::should_notify_voice_diag(
+            "function_call_dropped",
+            None
+        ));
+        assert!(super::should_notify_voice_diag(
+            "function_call_error",
+            Some(true)
+        ));
         assert!(super::should_notify_voice_diag("function_call_error", None));
-        assert!(!super::should_notify_voice_diag("function_call_error", Some(false)));
-        assert!(!super::should_notify_voice_diag("function_call_received", None));
+        assert!(!super::should_notify_voice_diag(
+            "function_call_error",
+            Some(false)
+        ));
+        assert!(!super::should_notify_voice_diag(
+            "function_call_received",
+            None
+        ));
         assert!(!super::should_notify_voice_diag("server_error", None));
-        assert!(!super::should_notify_voice_diag("duplex_stall_detected", None));
+        assert!(!super::should_notify_voice_diag(
+            "duplex_stall_detected",
+            None
+        ));
 
         assert_eq!(
             super::voice_diag_notice("duplex_stall_detected", "", "3 idle fillers", None),
