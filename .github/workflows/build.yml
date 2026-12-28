@@ -1,9 +1,7 @@
 name: Desktop
+# Started by hand only: pushes and pull requests never start a run. Tests run locally.
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-  pull_request:
 
 permissions:
   contents: read
